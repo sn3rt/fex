@@ -7,6 +7,8 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 
+use crate::dir_size::DirSizeValue;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Directory,
@@ -71,6 +73,7 @@ pub struct FileEntry {
     pub is_symlink: bool,
     pub symlink_target: Option<PathBuf>,
     pub size: u64,
+    pub dir_size: Option<DirSizeValue>,
     pub modified: Option<SystemTime>,
     pub mode: u32,
     pub kind: FileKind,
@@ -113,10 +116,21 @@ impl FileEntry {
             is_symlink,
             symlink_target,
             size,
+            dir_size: None,
             modified,
             mode,
             kind,
         })
+    }
+
+    pub fn display_size(&self) -> String {
+        if self.is_dir {
+            self.dir_size
+                .map(DirSizeValue::format)
+                .unwrap_or_else(|| "<DIR>".to_string())
+        } else {
+            format_size(self.size)
+        }
     }
 
     pub fn is_executable(&self) -> bool {

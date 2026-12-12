@@ -8,9 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode, PreviewState};
 use crate::config::ThemeConfig;
-use crate::fs_entry::{
-    FileEntry, FileKind, abbreviate_home, format_permissions, format_size, format_time,
-};
+use crate::fs_entry::{FileEntry, FileKind, abbreviate_home, format_permissions, format_time};
 use crate::preview::PreviewContent;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -145,10 +143,11 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App) {
             };
 
             let (glyph, name_style) = entry_style(entry, &app.config.theme);
-            let size_label = if entry.is_dir {
-                "<DIR>".to_string()
+            let size_label = entry.display_size();
+            let size_style = if entry.dir_size.is_some_and(|d| d.partial) {
+                Style::default().fg(Color::Yellow)
             } else {
-                format_size(entry.size)
+                Style::default().fg(Color::DarkGray)
             };
 
             let display_name = if entry.is_symlink {
@@ -173,7 +172,7 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(glyph, name_style),
                 Span::styled(fitted_name, name_style),
                 Span::raw(" ".repeat(filler)),
-                Span::styled(size_label, Style::default().fg(Color::DarkGray)),
+                Span::styled(size_label, size_style),
                 Span::raw(" "),
             ]);
 
@@ -355,7 +354,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(entry) = app.selected_entry() {
         let perms = format_permissions(entry.mode, entry.is_dir, entry.is_symlink);
         let mtime = format_time(entry.modified);
-        let size = format_size(entry.size);
+        let size = entry.display_size();
         Span::styled(
             format!(" {perms}  {size}  {mtime}"),
             Style::default().fg(Color::Gray),
@@ -474,7 +473,8 @@ fn render_help_modal(frame: &mut Frame) {
 
     let rows = [
         ("j / k / Up / Down", "Move cursor down / up"),
-        ("h / l / Enter", "Parent directory / enter dir or open file"),
+        ("h / l / Left / Right", "Parent directory / enter directory"),
+        ("Enter", "Enter directory or open file"),
         ("g / G", "Jump to top / bottom"),
         ("Ctrl-d / Ctrl-u", "Scroll half-page down / up"),
         ("~", "Jump to home directory"),
@@ -486,6 +486,7 @@ fn render_help_modal(frame: &mut Frame) {
         ("r", "Rename selected item"),
         ("a / A", "Create new file / directory"),
         ("d / Delete", "Delete selected or marked items"),
+        ("D", "Calculate full recursive dir sizes"),
         ("R / Ctrl-r", "Reload current directory"),
         ("? / q", "Toggle help / quit"),
     ];

@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod dir_size;
 mod fs_entry;
 mod input;
 mod ops;
@@ -25,7 +26,8 @@ use tokio::sync::mpsc;
 
 use crate::app::{App, InputMode, PromptKind, TaskResult};
 use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
-use crate::config::{CliOverrides, Config, parse_sort_mode};
+use crate::config::{CliOverrides, Config, parse_sort_mode, resolve_default_editor};
+use crate::dir_size::{DirSizeRequest, spawn_dir_size_worker};
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event};
 use crate::ops::Clipboard;
@@ -151,6 +153,7 @@ async fn run_app(
     let preview_cfg = config.preview.clone();
     let mut app = App::new(start_dir, config)?;
     let (preview_tx, mut preview_rx) = spawn_preview_worker(picker, preview_cfg);
+    let (dir_size_tx, mut dir_size_rx) = spawn_dir_size_worker();
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
 
     if let Some(first_warn) = lua.startup_warnings.first() {
@@ -158,15 +161,16 @@ async fn run_app(
     }
 
     // Apply any commands queued during init.lua / plugin startup.
-    let _ = apply_lua_commands(&mut app, &lua, &preview_tx, &op_tx);
+    let _ = apply_lua_commands(&mut app, &lua, &preview_tx, &dir_size_tx, &op_tx);
 
     if let Some(req) = app.make_preview_request() {
         let _ = preview_tx.send(req);
     }
+    let _ = dir_size_tx.send(app.make_dir_size_request(false));
     if let Some(entry) = app.selected_entry().cloned() {
         let errs = lua.dispatch_select(&entry);
         report_lua_errors(&mut app, &errs);
-        let _ = apply_lua_commands(&mut app, &lua, &preview_tx, &op_tx);
+        let _ = apply_lua_commands(&mut app, &lua, &preview_tx, &dir_size_tx, &op_tx);
     }
 
     let mut events = EventStream::new();
@@ -197,7 +201,13 @@ async fn run_app(
                                 lua.dispatch_key(key, &app.cwd, app.selected_entry());
                             report_lua_errors(&mut app, &errs);
 
-                            let cmd_open = apply_lua_commands(&mut app, &lua, &preview_tx, &op_tx);
+                            let cmd_open = apply_lua_commands(
+                                &mut app,
+                                &lua,
+                                &preview_tx,
+                                &dir_size_tx,
+                                &op_tx,
+                            );
                             if cmd_open.is_some() {
                                 open_target = cmd_open;
                             }
@@ -205,18 +215,39 @@ async fn run_app(
                             match hook_outcome {
                                 KeyHookOutcome::Handled => {}
                                 KeyHookOutcome::Action(act) => {
-                                    open_target = handle_action(&mut app, &lua, act, &preview_tx, &op_tx)
-                                        .or(open_target);
+                                    open_target = handle_action(
+                                        &mut app,
+                                        &lua,
+                                        act,
+                                        &preview_tx,
+                                        &dir_size_tx,
+                                        &op_tx,
+                                    )
+                                    .or(open_target);
                                 }
                                 KeyHookOutcome::Pass => {
                                     let action = map_key_event(key, &app.mode);
-                                    open_target = handle_action(&mut app, &lua, action, &preview_tx, &op_tx)
-                                        .or(open_target);
+                                    open_target = handle_action(
+                                        &mut app,
+                                        &lua,
+                                        action,
+                                        &preview_tx,
+                                        &dir_size_tx,
+                                        &op_tx,
+                                    )
+                                    .or(open_target);
                                 }
                             }
                         } else {
                             let action = map_key_event(key, &app.mode);
-                            open_target = handle_action(&mut app, &lua, action, &preview_tx, &op_tx);
+                            open_target = handle_action(
+                                &mut app,
+                                &lua,
+                                action,
+                                &preview_tx,
+                                &dir_size_tx,
+                                &op_tx,
+                            );
                         }
 
                         if let Some(spec) = open_target {
@@ -242,11 +273,15 @@ async fn run_app(
             Some(preview_res) = preview_rx.recv() => {
                 app.apply_preview_result(preview_res);
             }
+            Some(dir_size_update) = dir_size_rx.recv() => {
+                app.apply_dir_size_update(dir_size_update);
+            }
             Some(task_res) = op_rx.recv() => {
-                if app.apply_task_result(task_res)
-                    && let Some(req) = app.make_preview_request()
-                {
-                    let _ = preview_tx.send(req);
+                if app.apply_task_result(task_res) {
+                    if let Some(req) = app.make_preview_request() {
+                        let _ = preview_tx.send(req);
+                    }
+                    let _ = dir_size_tx.send(app.make_dir_size_request(false));
                 }
             }
         }
@@ -272,6 +307,7 @@ fn apply_lua_commands(
     app: &mut App,
     lua: &LuaRuntime,
     preview_tx: &mpsc::UnboundedSender<preview::PreviewRequest>,
+    dir_size_tx: &mpsc::UnboundedSender<DirSizeRequest>,
     op_tx: &mpsc::UnboundedSender<TaskResult>,
 ) -> Option<OpenSpec> {
     let mut pending_open = None;
@@ -284,6 +320,7 @@ fn apply_lua_commands(
                         if app.cwd != prev {
                             let errs = lua.dispatch_cd(&app.cwd, &prev);
                             report_lua_errors(app, &errs);
+                            let _ = dir_size_tx.send(app.make_dir_size_request(false));
                         }
                         if let Some(req) = app.make_preview_request() {
                             let _ = preview_tx.send(req);
@@ -299,7 +336,7 @@ fn apply_lua_commands(
             LuaHostCommand::Notify(msg) => app.set_info(msg),
             LuaHostCommand::NotifyError(msg) => app.set_error(msg),
             LuaHostCommand::Action(act) => {
-                if let Some(spec) = handle_action(app, lua, act, preview_tx, op_tx) {
+                if let Some(spec) = handle_action(app, lua, act, preview_tx, dir_size_tx, op_tx) {
                     pending_open = Some(spec);
                 }
             }
@@ -314,11 +351,13 @@ fn handle_action(
     lua: &LuaRuntime,
     action: Action,
     preview_tx: &mpsc::UnboundedSender<preview::PreviewRequest>,
+    dir_size_tx: &mpsc::UnboundedSender<DirSizeRequest>,
     op_tx: &mpsc::UnboundedSender<TaskResult>,
 ) -> Option<OpenSpec> {
     let prev_cwd = app.cwd.clone();
     let prev_selected = app.selected_entry().map(|e| e.path.clone());
     let mut needs_preview = false;
+    let mut needs_dir_sizes = false;
     let mut open_spec = None;
 
     match action {
@@ -327,7 +366,17 @@ fn handle_action(
         Action::Move(delta) => needs_preview = app.move_cursor(delta),
         Action::JumpTop => needs_preview = app.jump_top(),
         Action::JumpBottom => needs_preview = app.jump_bottom(),
-        Action::EnterOrOpen => {
+        Action::EnterDir => {
+            if let Some(entry) = app.selected_entry().cloned()
+                && entry.is_dir
+            {
+                match app.change_dir(entry.path, None) {
+                    Ok(()) => needs_preview = true,
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
+        Action::Open => {
             if let Some(entry) = app.selected_entry().cloned() {
                 if entry.is_dir {
                     match app.change_dir(entry.path, None) {
@@ -335,7 +384,7 @@ fn handle_action(
                         Err(err) => app.set_error(format!("{err}")),
                     }
                 } else {
-                    open_spec = resolve_open_spec(app, lua, &entry, preview_tx, op_tx);
+                    open_spec = resolve_open_spec(app, lua, &entry, preview_tx, dir_size_tx, op_tx);
                 }
             }
         }
@@ -348,7 +397,10 @@ fn handle_action(
             Err(err) => app.set_error(format!("{err}")),
         },
         Action::ToggleHidden => match app.toggle_hidden() {
-            Ok(()) => needs_preview = true,
+            Ok(()) => {
+                needs_preview = true;
+                needs_dir_sizes = true;
+            }
             Err(err) => app.set_error(format!("{err}")),
         },
         Action::CycleSort => match app.cycle_sort() {
@@ -461,11 +513,13 @@ fn handle_action(
                 };
                 match res {
                     Ok((msg, created_path)) => {
+                        app.invalidate_dir_size_cache();
                         if let Err(err) = app.reload_dir(Some(&created_path)) {
                             app.set_error(format!("Reload failed: {err}"));
                         } else {
                             app.set_info(msg);
                             needs_preview = true;
+                            needs_dir_sizes = true;
                         }
                     }
                     Err(err) => app.set_error(format!("{err}")),
@@ -484,19 +538,36 @@ fn handle_action(
                 _ => InputMode::Help,
             };
         }
-        Action::Refresh => match app.reload_dir(None) {
-            Ok(()) => {
-                app.set_info("Reloaded");
-                needs_preview = true;
+        Action::Refresh => {
+            app.invalidate_dir_size_cache();
+            match app.reload_dir(None) {
+                Ok(()) => {
+                    app.set_info("Reloaded");
+                    needs_preview = true;
+                    needs_dir_sizes = true;
+                }
+                Err(err) => app.set_error(format!("{err}")),
             }
-            Err(err) => app.set_error(format!("{err}")),
-        },
+        }
+        Action::CalcDirSizes => {
+            let req = app.make_dir_size_request(true);
+            if req.dirs.is_empty() {
+                app.set_info("No subdirectories to measure");
+            } else {
+                app.set_info(format!(
+                    "Calculating full sizes for {} dir(s)...",
+                    req.dirs.len()
+                ));
+                let _ = dir_size_tx.send(req);
+            }
+        }
     }
 
     if app.cwd != prev_cwd {
+        needs_dir_sizes = true;
         let errs = lua.dispatch_cd(&app.cwd, &prev_cwd);
         report_lua_errors(app, &errs);
-        let _ = apply_lua_commands(app, lua, preview_tx, op_tx);
+        let _ = apply_lua_commands(app, lua, preview_tx, dir_size_tx, op_tx);
     }
 
     let now_selected = app.selected_entry().cloned();
@@ -505,11 +576,15 @@ fn handle_action(
     {
         let errs = lua.dispatch_select(entry);
         report_lua_errors(app, &errs);
-        let _ = apply_lua_commands(app, lua, preview_tx, op_tx);
+        let _ = apply_lua_commands(app, lua, preview_tx, dir_size_tx, op_tx);
     }
 
     if needs_preview && let Some(req) = app.make_preview_request() {
         let _ = preview_tx.send(req);
+    }
+
+    if needs_dir_sizes {
+        let _ = dir_size_tx.send(app.make_dir_size_request(false));
     }
 
     open_spec
@@ -520,11 +595,12 @@ fn resolve_open_spec(
     lua: &LuaRuntime,
     entry: &FileEntry,
     preview_tx: &mpsc::UnboundedSender<preview::PreviewRequest>,
+    dir_size_tx: &mpsc::UnboundedSender<DirSizeRequest>,
     op_tx: &mpsc::UnboundedSender<TaskResult>,
 ) -> Option<OpenSpec> {
     let (outcome, errs) = lua.dispatch_open(entry);
     report_lua_errors(app, &errs);
-    let _ = apply_lua_commands(app, lua, preview_tx, op_tx);
+    let _ = apply_lua_commands(app, lua, preview_tx, dir_size_tx, op_tx);
 
     match outcome {
         OpenHookOutcome::Handled => None,
@@ -540,13 +616,7 @@ fn resolve_open_spec(
         }),
         OpenHookOutcome::Pass => match entry.kind {
             FileKind::Text => {
-                let editor = app
-                    .config
-                    .editor
-                    .clone()
-                    .or_else(|| std::env::var("VISUAL").ok())
-                    .or_else(|| std::env::var("EDITOR").ok())
-                    .unwrap_or_else(|| "vi".to_string());
+                let editor = resolve_default_editor(app.config.editor.as_deref());
                 Some(OpenSpec {
                     program: editor,
                     args: vec![entry.path.to_string_lossy().into_owned()],

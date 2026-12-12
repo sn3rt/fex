@@ -9,7 +9,8 @@ pub enum Action {
     Move(isize),
     JumpTop,
     JumpBottom,
-    EnterOrOpen,
+    EnterDir,
+    Open,
     GoParent,
     GoHome,
     ToggleHidden,
@@ -31,6 +32,7 @@ pub enum Action {
     ScrollPreview(i32),
     ToggleHelp,
     Refresh,
+    CalcDirSizes,
 }
 
 pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
@@ -82,7 +84,8 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('k') | KeyCode::Up => Action::Move(-1),
         KeyCode::Char('g') | KeyCode::Home => Action::JumpTop,
         KeyCode::Char('G') | KeyCode::End => Action::JumpBottom,
-        KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Action::EnterOrOpen,
+        KeyCode::Char('l') | KeyCode::Right => Action::EnterDir,
+        KeyCode::Enter => Action::Open,
         KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => Action::GoParent,
         KeyCode::Char('~') => Action::GoHome,
         KeyCode::Char('.') => Action::ToggleHidden,
@@ -93,6 +96,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('x') => Action::YankCut,
         KeyCode::Char('p') => Action::Paste,
         KeyCode::Char('d') | KeyCode::Delete => Action::StartDelete,
+        KeyCode::Char('D') => Action::CalcDirSizes,
         KeyCode::Char('r') => Action::StartRename,
         KeyCode::Char('a') => Action::StartNewFile,
         KeyCode::Char('A') => Action::StartNewDir,
@@ -101,5 +105,21 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('?') => Action::ToggleHelp,
         KeyCode::Char('R') => Action::Refresh,
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_and_l_only_enter_dirs_while_enter_opens() {
+        let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+        let l_key = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        assert_eq!(map_key_event(right, &InputMode::Normal), Action::EnterDir);
+        assert_eq!(map_key_event(l_key, &InputMode::Normal), Action::EnterDir);
+        assert_eq!(map_key_event(enter, &InputMode::Normal), Action::Open);
     }
 }

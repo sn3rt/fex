@@ -10,8 +10,8 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, Table, Value};
 
 use crate::config::{
-    CliOverrides, Config, PreviewConfig, ThemeConfig, default_config_root, parse_color,
-    parse_sort_mode,
+    CliOverrides, Config, PreviewConfig, ThemeConfig, default_config_root, executable_on_path,
+    parse_color, parse_dir_size_mode, parse_sort_mode,
 };
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::Action;
@@ -311,6 +311,15 @@ impl LuaRuntime {
             } else {
                 self.startup_warnings
                     .push(format!("unknown fex.sort value '{raw}'"));
+            }
+        }
+        if let Value::String(s) = fex.get::<Value>("dir_size")? {
+            let raw = s.to_str()?;
+            if let Some(mode) = parse_dir_size_mode(&raw) {
+                config.dir_size = mode;
+            } else {
+                self.startup_warnings
+                    .push(format!("unknown fex.dir_size value '{raw}'"));
             }
         }
         if let Value::Integer(n) = fex.get::<Value>("pane_ratio")? {
@@ -803,23 +812,6 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn executable_on_path(name: &str) -> bool {
-    if name.contains('/') {
-        let p = Path::new(name);
-        return p.is_file();
-    }
-    let Ok(path_var) = std::env::var("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return true;
-        }
-    }
-    false
-}
-
 pub fn format_key_event(key: KeyEvent) -> String {
     let mut prefix = String::new();
     if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -868,7 +860,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "half_page_up" => Some(Action::Move(-15)),
         "top" => Some(Action::JumpTop),
         "bottom" => Some(Action::JumpBottom),
-        "enter" | "open" => Some(Action::EnterOrOpen),
+        "enter" | "enter_dir" => Some(Action::EnterDir),
+        "open" => Some(Action::Open),
         "parent" => Some(Action::GoParent),
         "home" => Some(Action::GoHome),
         "toggle_hidden" => Some(Action::ToggleHidden),
@@ -886,6 +879,7 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "scroll_preview_up" => Some(Action::ScrollPreview(-8)),
         "help" => Some(Action::ToggleHelp),
         "refresh" => Some(Action::Refresh),
+        "calc_dir_sizes" | "dir_sizes" => Some(Action::CalcDirSizes),
         _ => None,
     }
 }

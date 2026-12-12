@@ -56,10 +56,18 @@ impl Default for ThemeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirSizeMode {
+    Auto,
+    OnDemand,
+    Off,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub show_hidden: bool,
     pub sort_mode: SortMode,
+    pub dir_size: DirSizeMode,
     pub pane_ratio: u16,
     pub editor: Option<String>,
     pub opener: Option<String>,
@@ -72,6 +80,7 @@ impl Default for Config {
         Self {
             show_hidden: false,
             sort_mode: SortMode::Name,
+            dir_size: DirSizeMode::Auto,
             pane_ratio: 45,
             editor: None,
             opener: None,
@@ -98,6 +107,15 @@ impl Config {
         if let Some(sort_mode) = cli.sort_mode {
             self.sort_mode = sort_mode;
         }
+    }
+}
+
+pub fn parse_dir_size_mode(raw: &str) -> Option<DirSizeMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(DirSizeMode::Auto),
+        "on_demand" | "on-demand" | "manual" => Some(DirSizeMode::OnDemand),
+        "off" | "none" | "false" => Some(DirSizeMode::Off),
+        _ => None,
     }
 }
 
@@ -141,6 +159,41 @@ pub fn parse_color(raw: &str) -> Option<Color> {
         "white" => Some(Color::White),
         _ => None,
     }
+}
+
+pub fn executable_on_path(name: &str) -> bool {
+    if name.contains('/') {
+        return std::path::Path::new(name).is_file();
+    }
+    let Ok(path_var) = std::env::var("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_default_editor(configured: Option<&str>) -> String {
+    if let Some(ed) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return ed.to_string();
+    }
+    for var in ["VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    for candidate in ["nvim", "vim", "vi"] {
+        if executable_on_path(candidate) {
+            return candidate.to_string();
+        }
+    }
+    "vi".to_string()
 }
 
 pub fn default_config_root() -> Option<PathBuf> {

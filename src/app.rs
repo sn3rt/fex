@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use ratatui::widgets::ListState;
 
-use crate::config::Config;
-use crate::fs_entry::{FileEntry, SortMode, read_dir_entries};
+use crate::config::{Config, DirSizeMode};
+use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
+use crate::fs_entry::{FileEntry, SortMode, read_dir_entries, sort_entries};
 use crate::ops::Clipboard;
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
 
@@ -63,6 +65,8 @@ pub struct App {
     pub entries: Vec<FileEntry>,
     pub list_state: ListState,
     pub dir_history: HashMap<PathBuf, PathBuf>,
+    pub dir_size_cache: HashMap<PathBuf, (Option<SystemTime>, DirSizeValue)>,
+    pub dir_size_generation: u64,
     pub marked: HashSet<PathBuf>,
     pub clipboard: Option<Clipboard>,
     pub show_hidden: bool,
@@ -87,6 +91,8 @@ impl App {
             entries: Vec::new(),
             list_state: ListState::default(),
             dir_history: HashMap::new(),
+            dir_size_cache: HashMap::new(),
+            dir_size_generation: 0,
             marked: HashSet::new(),
             clipboard: None,
             show_hidden,
@@ -137,6 +143,22 @@ impl App {
 
         let prev_index = self.list_state.selected().unwrap_or(0);
         self.entries = read_dir_entries(&self.cwd, self.show_hidden, self.sort_mode)?;
+
+        // Hydrate cached directory sizes immediately so revisiting folders is instant.
+        let mut hydrated_any = false;
+        for entry in &mut self.entries {
+            if entry.is_dir
+                && let Some((cached_mtime, val)) = self.dir_size_cache.get(&entry.path)
+                && *cached_mtime == entry.modified
+            {
+                entry.dir_size = Some(*val);
+                entry.size = val.bytes;
+                hydrated_any = true;
+            }
+        }
+        if hydrated_any && self.sort_mode == SortMode::Size {
+            sort_entries(&mut self.entries, self.sort_mode);
+        }
 
         if self.entries.is_empty() {
             self.list_state.select(None);
@@ -339,6 +361,67 @@ impl App {
         }
     }
 
+    pub fn invalidate_dir_size_cache(&mut self) {
+        let cwd = self.cwd.clone();
+        self.dir_size_cache
+            .retain(|path, _| !path.starts_with(&cwd) && !cwd.starts_with(path));
+    }
+
+    pub fn make_dir_size_request(&mut self, force_uncapped: bool) -> DirSizeRequest {
+        self.dir_size_generation = self.dir_size_generation.wrapping_add(1);
+
+        if force_uncapped {
+            for entry in &mut self.entries {
+                if entry.is_dir {
+                    self.dir_size_cache.remove(&entry.path);
+                }
+            }
+        }
+
+        let dirs = if !force_uncapped && self.config.dir_size != DirSizeMode::Auto {
+            Vec::new()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| e.is_dir && (force_uncapped || e.dir_size.is_none()))
+                .map(|e| e.path.clone())
+                .collect()
+        };
+
+        DirSizeRequest {
+            generation: self.dir_size_generation,
+            dirs,
+            uncapped: force_uncapped,
+        }
+    }
+
+    pub fn apply_dir_size_update(&mut self, update: DirSizeUpdate) {
+        if update.generation != self.dir_size_generation {
+            return;
+        }
+        let mut updated = false;
+        for entry in &mut self.entries {
+            if entry.path == update.path && entry.is_dir {
+                entry.dir_size = Some(update.value);
+                entry.size = update.value.bytes;
+                self.dir_size_cache
+                    .insert(entry.path.clone(), (entry.modified, update.value));
+                updated = true;
+                break;
+            }
+        }
+
+        if updated && self.sort_mode == SortMode::Size {
+            let selected_path = self.selected_entry().map(|e| e.path.clone());
+            sort_entries(&mut self.entries, self.sort_mode);
+            if let Some(ref target) = selected_path
+                && let Some(pos) = self.entries.iter().position(|e| &e.path == target)
+            {
+                self.list_state.select(Some(pos));
+            }
+        }
+    }
+
     pub fn apply_task_result(&mut self, res: TaskResult) -> bool {
         self.op_in_progress = false;
         match res {
@@ -351,6 +434,7 @@ impl App {
                     self.clipboard = None;
                 }
                 self.marked.clear();
+                self.invalidate_dir_size_cache();
                 if let Err(err) = self.reload_dir(select_path.as_deref()) {
                     self.set_error(format!("Reload failed: {err}"));
                 } else {
@@ -406,5 +490,51 @@ mod tests {
             app.preview,
             PreviewState::Ready(ref content) if matches!(content.as_ref(), PreviewContent::Error(_))
         ));
+    }
+
+    #[test]
+    fn dir_size_updates_cache_and_resorts_without_losing_selection() {
+        let root = TempDir::new().unwrap();
+        let small = root.path().join("a_small");
+        let big = root.path().join("b_big");
+        fs::create_dir(&small).unwrap();
+        fs::create_dir(&big).unwrap();
+
+        let cfg = Config {
+            sort_mode: SortMode::Size,
+            ..Default::default()
+        };
+        let mut app = App::new(root.path().to_path_buf(), cfg).unwrap();
+        assert_eq!(app.selected_entry().unwrap().name, "a_small");
+
+        let req = app.make_dir_size_request(false);
+        assert_eq!(req.dirs.len(), 2);
+
+        app.apply_dir_size_update(DirSizeUpdate {
+            generation: req.generation,
+            path: small.clone(),
+            value: DirSizeValue {
+                bytes: 100,
+                partial: false,
+            },
+        });
+        app.apply_dir_size_update(DirSizeUpdate {
+            generation: req.generation,
+            path: big.clone(),
+            value: DirSizeValue {
+                bytes: 50_000,
+                partial: false,
+            },
+        });
+
+        // Under SortMode::Size, b_big now sorts first while cursor stays on a_small.
+        assert_eq!(app.entries[0].name, "b_big");
+        assert_eq!(app.entries[0].display_size(), "48.8 KiB");
+        assert_eq!(app.selected_entry().unwrap().name, "a_small");
+
+        // Reloading rehydrates sizes from cache immediately (no new scan needed).
+        app.reload_dir(None).unwrap();
+        let next_req = app.make_dir_size_request(false);
+        assert!(next_req.dirs.is_empty());
     }
 }

@@ -11,6 +11,7 @@ local fex = require("fex")
 -- Settings (Rule 1: assign; nested data stays nested)
 fex.show_hidden = false
 fex.sort = "name"          -- "name" | "size" | "mtime" | "ext"
+fex.dir_size = "auto"      -- "auto" (capped background scan) | "on_demand" (press D) | "off"
 fex.pane_ratio = 45        -- left pane percentage (15..85)
 
 if fex.has_executable("nvim") then
