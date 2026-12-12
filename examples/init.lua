@@ -24,6 +24,9 @@ fex.preview = {
   max_bytes = 262144,
   debounce_ms = 35,
   syntax_theme = "base16-ocean.dark",
+  video_autoplay = true,
+  video_fps = 12,
+  video_max_width = 360,
 }
 
 fex.theme = {

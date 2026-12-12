@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use ratatui::style::Color;
 
-use crate::fs_entry::SortMode;
+use crate::fs_entry::{FileKind, SortMode};
 
 #[derive(Debug, Clone)]
 pub struct PreviewConfig {
@@ -12,6 +12,9 @@ pub struct PreviewConfig {
     pub max_bytes: usize,
     pub debounce_ms: u64,
     pub syntax_theme: String,
+    pub video_autoplay: bool,
+    pub video_fps: u32,
+    pub video_max_width: u32,
 }
 
 impl Default for PreviewConfig {
@@ -21,6 +24,9 @@ impl Default for PreviewConfig {
             max_bytes: 256 * 1024,
             debounce_ms: 35,
             syntax_theme: "base16-ocean.dark".to_string(),
+            video_autoplay: true,
+            video_fps: 12,
+            video_max_width: 360,
         }
     }
 }
@@ -196,6 +202,83 @@ pub fn resolve_default_editor(configured: Option<&str>) -> String {
         }
     }
     "vi".to_string()
+}
+
+pub fn resolve_default_opener(
+    configured: Option<&str>,
+    kind: FileKind,
+    path: &std::path::Path,
+) -> std::result::Result<(String, Vec<String>), String> {
+    let path_str = path.to_string_lossy().into_owned();
+
+    if let Some(op) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((op.to_string(), vec![path_str]));
+    }
+
+    // 1. Prefer desktop openers when available on PATH or standard system paths.
+    if cfg!(target_os = "macos") && executable_on_path("open") {
+        return Ok(("open".to_string(), vec![path_str]));
+    }
+    for candidate in ["xdg-open", "/usr/bin/xdg-open"] {
+        if executable_on_path(candidate) {
+            return Ok((candidate.to_string(), vec![path_str]));
+        }
+    }
+    for candidate in ["gio", "/usr/bin/gio"] {
+        if executable_on_path(candidate) {
+            return Ok((candidate.to_string(), vec!["open".to_string(), path_str]));
+        }
+    }
+    for candidate in ["kde-open", "wslview"] {
+        if executable_on_path(candidate) {
+            return Ok((candidate.to_string(), vec![path_str]));
+        }
+    }
+
+    // 2. Fall back to installed kind-specific viewers/players.
+    let kind_candidates: &[(&str, &[&str])] = match kind {
+        FileKind::Video => &[
+            ("mpv", &[]),
+            ("vlc", &[]),
+            ("celluloid", &[]),
+            ("totem", &[]),
+            ("ffplay", &["-autoexit"]),
+        ],
+        FileKind::Image => &[
+            ("imv", &[]),
+            ("swayimg", &[]),
+            ("nsxiv", &[]),
+            ("sxiv", &[]),
+            ("feh", &[]),
+            ("loupe", &[]),
+            ("eog", &[]),
+            ("gwenview", &[]),
+            ("ristretto", &[]),
+            ("ffplay", &[]),
+        ],
+        FileKind::Audio => &[("mpv", &[]), ("vlc", &[]), ("ffplay", &["-autoexit"])],
+        FileKind::Pdf => &[
+            ("zathura", &[]),
+            ("evince", &[]),
+            ("okular", &[]),
+            ("mupdf", &[]),
+            ("qpdfview", &[]),
+        ],
+        _ => &[],
+    };
+
+    for (prog, extra_args) in kind_candidates {
+        if executable_on_path(prog) {
+            let mut args: Vec<String> = extra_args.iter().map(|s| (*s).to_string()).collect();
+            args.push(path_str);
+            return Ok(((*prog).to_string(), args));
+        }
+    }
+
+    Err(format!(
+        "No opener found for {} — install xdg-utils or set fex.openers in init.lua",
+        kind.label()
+    ))
 }
 
 pub fn default_config_root() -> Option<PathBuf> {

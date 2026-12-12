@@ -31,12 +31,15 @@ use tokio::time::Instant;
 
 use crate::app::{App, FuzzyState, InputMode, PromptKind, TaskResult};
 use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
-use crate::config::{CliOverrides, Config, parse_sort_mode, resolve_default_editor};
+use crate::config::{
+    CliOverrides, Config, parse_sort_mode, resolve_default_editor, resolve_default_opener,
+};
 use crate::dir_size::{DirSizeRequest, spawn_dir_size_worker};
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event};
 use crate::ops::Clipboard;
 use crate::preview::spawn_preview_worker;
+use crate::preview::video_player::{VideoCommand, spawn_video_player};
 use crate::prompt::PromptState;
 use crate::search::{FuzzyBatch, spawn_fuzzy_walk};
 use crate::watcher::DirWatcher;
@@ -155,6 +158,7 @@ async fn main() -> Result<()> {
 
 struct Channels {
     preview_tx: mpsc::UnboundedSender<preview::PreviewRequest>,
+    video_tx: mpsc::UnboundedSender<VideoCommand>,
     dir_size_tx: mpsc::UnboundedSender<DirSizeRequest>,
     op_tx: mpsc::UnboundedSender<TaskResult>,
     fuzzy_tx: mpsc::UnboundedSender<FuzzyBatch>,
@@ -182,7 +186,12 @@ async fn run_app(
 ) -> Result<PathBuf> {
     let preview_cfg = config.preview.clone();
     let mut app = App::new(start_dir, config)?;
-    let (preview_tx, mut preview_rx) = spawn_preview_worker(picker, preview_cfg);
+    let (preview_tx, mut preview_rx) = spawn_preview_worker(picker.clone(), preview_cfg.clone());
+    let (video_tx, mut video_rx) = spawn_video_player(
+        picker,
+        preview_cfg,
+        std::sync::Arc::clone(&app.preview_render_size),
+    );
     let (dir_size_tx, mut dir_size_rx) = spawn_dir_size_worker();
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
     let (fuzzy_tx, mut fuzzy_rx) = mpsc::unbounded_channel::<FuzzyBatch>();
@@ -193,6 +202,7 @@ async fn run_app(
 
     let channels = Channels {
         preview_tx,
+        video_tx,
         dir_size_tx,
         op_tx,
         fuzzy_tx,
@@ -208,6 +218,7 @@ async fn run_app(
     if let Some(req) = app.make_preview_request() {
         let _ = channels.preview_tx.send(req);
     }
+    let _ = channels.video_tx.send(app.video_command_for_selection());
     let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
     if let Some(entry) = app.selected_entry().cloned() {
         let errs = lua.dispatch_select(&entry);
@@ -276,15 +287,23 @@ async fn run_app(
                                 SuspendAction::BulkRename(_) | SuspendAction::Subshell => true,
                             };
                             if needs_tty {
+                                let _ = channels.video_tx.send(VideoCommand::Stop);
+                                app.video_playing = false;
                                 drop(events);
                                 run_suspend_action(terminal, &mut app, action);
                                 events = EventStream::new();
                                 if let Some(req) = app.make_preview_request() {
                                     let _ = channels.preview_tx.send(req);
                                 }
+                                let _ = channels.video_tx.send(app.video_command_for_selection());
                                 let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                                 watch_deadline = None;
                             } else {
+                                // Pause inline preview while an external player opens the video.
+                                if matches!(action, SuspendAction::Open(_)) && app.video_playing {
+                                    app.video_playing = false;
+                                    let _ = channels.video_tx.send(VideoCommand::Stop);
+                                }
                                 run_suspend_action(terminal, &mut app, action);
                             }
                         }
@@ -295,6 +314,13 @@ async fn run_app(
             }
             Some(preview_res) = preview_rx.recv() => {
                 app.apply_preview_result(preview_res);
+            }
+            Some(mut video_frame) = video_rx.recv() => {
+                // Keep only the latest decoded frame so playback never falls behind.
+                while let Ok(newer) = video_rx.try_recv() {
+                    video_frame = newer;
+                }
+                app.apply_video_frame(video_frame);
             }
             Some(dir_size_update) = dir_size_rx.recv() => {
                 app.apply_dir_size_update(dir_size_update);
@@ -315,6 +341,7 @@ async fn run_app(
                     if let Some(req) = app.make_preview_request() {
                         let _ = channels.preview_tx.send(req);
                     }
+                    let _ = channels.video_tx.send(app.video_command_for_selection());
                     let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                 }
             }
@@ -323,6 +350,7 @@ async fn run_app(
                     if let Some(req) = app.make_preview_request() {
                         let _ = channels.preview_tx.send(req);
                     }
+                    let _ = channels.video_tx.send(app.video_command_for_selection());
                     let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                 }
             }
@@ -358,6 +386,7 @@ fn apply_lua_commands(
                         if let Some(req) = app.make_preview_request() {
                             let _ = channels.preview_tx.send(req);
                         }
+                        let _ = channels.video_tx.send(app.video_command_for_selection());
                         if let Some(entry) = app.selected_entry().cloned() {
                             let errs = lua.dispatch_select(&entry);
                             report_lua_errors(app, &errs);
@@ -742,6 +771,11 @@ fn handle_action(
                 let _ = channels.dir_size_tx.send(req);
             }
         }
+        Action::ToggleVideoPlayback => {
+            if let Some(cmd) = app.toggle_video_playback() {
+                let _ = channels.video_tx.send(cmd);
+            }
+        }
     }
 
     if app.cwd != prev_cwd {
@@ -760,8 +794,11 @@ fn handle_action(
         let _ = apply_lua_commands(app, lua, channels);
     }
 
-    if needs_preview && let Some(req) = app.make_preview_request() {
-        let _ = channels.preview_tx.send(req);
+    if needs_preview {
+        if let Some(req) = app.make_preview_request() {
+            let _ = channels.preview_tx.send(req);
+        }
+        let _ = channels.video_tx.send(app.video_command_for_selection());
     }
 
     if needs_dir_sizes {
@@ -804,19 +841,19 @@ fn resolve_open_spec(
                 })
             }
             _ => {
-                let opener = app.config.opener.clone().unwrap_or_else(|| {
-                    if cfg!(target_os = "macos") {
-                        "open".to_string()
-                    } else {
-                        "xdg-open".to_string()
+                match resolve_default_opener(app.config.opener.as_deref(), entry.kind, &entry.path)
+                {
+                    Ok((program, args)) => Some(OpenSpec {
+                        program,
+                        args,
+                        terminal: false,
+                        reload_path: None,
+                    }),
+                    Err(msg) => {
+                        app.set_error(msg);
+                        None
                     }
-                });
-                Some(OpenSpec {
-                    program: opener,
-                    args: vec![entry.path.to_string_lossy().into_owned()],
-                    terminal: false,
-                    reload_path: None,
-                })
+                }
             }
         },
     }

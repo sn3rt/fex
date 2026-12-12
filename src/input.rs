@@ -48,6 +48,7 @@ pub enum Action {
     ToggleHelp,
     Refresh,
     CalcDirSizes,
+    ToggleVideoPlayback,
 }
 
 pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
@@ -171,6 +172,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('Y') => Action::CopyPath,
         KeyCode::Char('x') => Action::YankCut,
         KeyCode::Char('p') => Action::Paste,
+        KeyCode::Char('P') => Action::ToggleVideoPlayback,
         KeyCode::Char('$') => Action::Subshell,
         KeyCode::Char('/') => Action::StartFilter,
         KeyCode::Char('d') | KeyCode::Delete => Action::StartDelete,

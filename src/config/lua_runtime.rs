@@ -667,6 +667,19 @@ fn read_preview_config(tbl: &Table, preview: &mut PreviewConfig) -> Result<()> {
             preview.syntax_theme = name;
         }
     }
+    if let Value::Boolean(b) = tbl.get::<Value>("video_autoplay")? {
+        preview.video_autoplay = b;
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("video_fps")?
+        && n > 0
+    {
+        preview.video_fps = (n as u32).clamp(1, 30);
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("video_max_width")?
+        && n > 0
+    {
+        preview.video_max_width = (n as u32).clamp(120, 960);
+    }
     Ok(())
 }
 
@@ -887,6 +900,7 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "fuzzy_find" | "fuzzy" => Some(Action::StartFuzzyFind),
         "copy_path" => Some(Action::CopyPath),
         "subshell" | "shell" => Some(Action::Subshell),
+        "toggle_video_playback" | "video_pause" => Some(Action::ToggleVideoPlayback),
         _ => None,
     }
 }

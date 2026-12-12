@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod media;
 pub mod text;
+pub mod video_player;
 
 use std::path::PathBuf;
 use std::time::Duration;

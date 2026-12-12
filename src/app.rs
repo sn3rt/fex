@@ -2,16 +2,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use ratatui::widgets::ListState;
+use ratatui_image::protocol::Protocol;
 
 use crate::config::{Config, DirSizeMode};
 use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
-use crate::fs_entry::{FileEntry, SortMode, read_dir_entries, sort_entries};
+use crate::fs_entry::{FileEntry, FileKind, SortMode, read_dir_entries, sort_entries};
 use crate::ops::Clipboard;
+use crate::preview::video_player::{VideoCommand, VideoFrame, pack_size};
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
 use crate::prompt::PromptState;
 use crate::search::{FuzzyBatch, FuzzyCandidate, FuzzyMatch, filter_entries, score_candidates};
@@ -139,6 +141,9 @@ pub struct App {
     pub preview: PreviewState,
     pub preview_scroll: u16,
     pub preview_generation: u64,
+    pub preview_render_size: Arc<AtomicU32>,
+    pub video_frame: Option<Protocol>,
+    pub video_playing: bool,
     pub status: Option<StatusMessage>,
     pub should_quit: bool,
     pub op_in_progress: bool,
@@ -168,6 +173,9 @@ impl App {
             preview: PreviewState::Empty,
             preview_scroll: 0,
             preview_generation: 0,
+            preview_render_size: Arc::new(AtomicU32::new(pack_size(60, 24))),
+            video_frame: None,
+            video_playing: false,
             status: None,
             should_quit: false,
             op_in_progress: false,
@@ -429,6 +437,8 @@ impl App {
     pub fn make_preview_request(&mut self) -> Option<PreviewRequest> {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_scroll = 0;
+        self.video_frame = None;
+        self.video_playing = false;
 
         let Some(entry) = self.selected_entry() else {
             self.preview = PreviewState::Empty;
@@ -446,6 +456,50 @@ impl App {
             show_hidden: self.show_hidden,
             sort_mode: self.sort_mode,
         })
+    }
+
+    pub fn video_command_for_selection(&mut self) -> VideoCommand {
+        if !self.config.preview.video_autoplay {
+            self.video_playing = false;
+            return VideoCommand::Stop;
+        }
+        let video_path = self
+            .selected_entry()
+            .filter(|e| e.kind == FileKind::Video)
+            .map(|e| e.path.clone());
+        if let Some(path) = video_path {
+            self.video_playing = true;
+            return VideoCommand::Start {
+                generation: self.preview_generation,
+                path,
+            };
+        }
+        self.video_playing = false;
+        VideoCommand::Stop
+    }
+
+    pub fn toggle_video_playback(&mut self) -> Option<VideoCommand> {
+        let video_path = self
+            .selected_entry()
+            .filter(|e| e.kind == FileKind::Video)
+            .map(|e| e.path.clone())?;
+        if self.video_playing {
+            self.video_playing = false;
+            Some(VideoCommand::Stop)
+        } else {
+            self.video_playing = true;
+            Some(VideoCommand::Start {
+                generation: self.preview_generation,
+                path: video_path,
+            })
+        }
+    }
+
+    pub fn apply_video_frame(&mut self, frame: VideoFrame) {
+        if frame.generation != self.preview_generation || !self.video_playing {
+            return;
+        }
+        self.video_frame = Some(frame.protocol);
     }
 
     pub fn apply_preview_result(&mut self, result: PreviewResult) {

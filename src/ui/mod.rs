@@ -1,9 +1,11 @@
+use std::sync::atomic::Ordering;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use ratatui_image::{Resize, StatefulImage};
+use ratatui_image::{Image, Resize, StatefulImage};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, FuzzyState, InputMode, PreviewState};
@@ -13,6 +15,7 @@ use crate::fs_entry::{
 };
 use crate::preview::PreviewContent;
 use crate::preview::media::format_duration;
+use crate::preview::video_player::pack_size;
 use crate::prompt::PromptState;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -282,15 +285,40 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
+    // Track current preview pane size so the video player encodes frames to fit cleanly.
+    app.preview_render_size.store(
+        pack_size(inner.width, inner.height.saturating_sub(1).max(1)),
+        Ordering::Relaxed,
+    );
+
+    let video_playing = app.video_playing;
+    let live_video_frame = app.video_frame.as_ref();
+
     match &mut app.preview {
         PreviewState::Empty => {
             let p = Paragraph::new(" No item selected").style(Style::default().fg(Color::DarkGray));
             frame.render_widget(p, inner);
         }
         PreviewState::Loading => {
-            let p =
-                Paragraph::new(" Loading preview...").style(Style::default().fg(Color::DarkGray));
-            frame.render_widget(p, inner);
+            if let Some(live) = live_video_frame {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(3), Constraint::Length(1)])
+                    .split(inner);
+                frame.render_widget(Image::new(live), chunks[0]);
+                let badge = Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        " ▶ PLAYING ",
+                        Style::default().fg(Color::Black).bg(Color::LightGreen),
+                    ),
+                    Span::styled(" [P] Pause", Style::default().fg(Color::DarkGray)),
+                ]));
+                frame.render_widget(badge, chunks[1]);
+            } else {
+                let p = Paragraph::new(" Loading preview...")
+                    .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(p, inner);
+            }
         }
         PreviewState::Ready(content) => match content.as_mut() {
             PreviewContent::Directory(entries) => {
@@ -362,22 +390,29 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
                 meta,
                 hint,
             } => {
-                if let Some(proto) = protocol {
+                if live_video_frame.is_some() || protocol.is_some() {
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([Constraint::Min(3), Constraint::Length(1)])
                         .split(inner);
 
-                    let image_widget = StatefulImage::default().resize(Resize::Fit(None));
-                    frame.render_stateful_widget(image_widget, chunks[0], proto);
+                    if let Some(live) = live_video_frame {
+                        frame.render_widget(Image::new(live), chunks[0]);
+                    } else if let Some(proto) = protocol {
+                        let image_widget = StatefulImage::default().resize(Resize::Fit(None));
+                        frame.render_stateful_widget(image_widget, chunks[0], proto);
+                    }
 
+                    let (state_label, state_bg) = if video_playing {
+                        (" ▶ PLAYING ", Color::LightGreen)
+                    } else {
+                        (" ⏸ PAUSED ", Color::Yellow)
+                    };
                     let info = Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            " VIDEO ",
-                            Style::default().fg(Color::Black).bg(Color::Magenta),
-                        ),
+                        Span::styled(state_label, Style::default().fg(Color::Black).bg(state_bg)),
                         Span::raw(" "),
                         Span::styled(meta.summary_badge(), Style::default().fg(Color::Gray)),
+                        Span::styled("  [P] play/pause", Style::default().fg(Color::DarkGray)),
                     ]));
                     frame.render_widget(info, chunks[1]);
                 } else {
@@ -864,6 +899,7 @@ fn render_help_modal(frame: &mut Frame) {
         ("/  /  Esc", "Live filter directory / clear filter"),
         ("Ctrl-f", "Recursive fuzzy file finder"),
         ("J / K / PgDn / PgUp", "Scroll text / archive / PDF preview"),
+        ("P", "Play / pause inline video preview"),
         (".", "Toggle hidden files"),
         ("s", "Cycle sort mode (name, size, mtime, ext)"),
         ("Space / v", "Toggle mark / clear marks"),

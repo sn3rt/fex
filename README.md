@@ -9,7 +9,7 @@ A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`)
 - **Inline previews** (non-blocking, cancelled immediately on cursor movement):
   - **Text & code**: syntax-highlighted (`syntect`) with binary detection and scrolling (`J`/`K`).
   - **Images**: Kitty Graphics, Sixel, iTerm2, and automatic Unicode half-block fallback (`ratatui-image`).
-  - **Videos**: cached `ffmpeg` keyframe thumbnails + `ffprobe` resolution/duration/codec/fps metadata.
+  - **Videos**: inline animated playback right inside the preview pane (`ffmpeg` PPM frame stream, `P` to play/pause, muted by default) + `ffprobe` resolution/duration/codec/fps metadata.
   - **Audio**: `ffprobe` tags (title, artist, album, bitrate, sample rate) + cached embedded cover art.
   - **PDFs**: cached page-1 image preview via `pdftoppm` (or `pdftotext` fallback).
   - **Archives**: pure-Rust listing for `.zip`, `.tar`, and `.tar.gz`/`.tgz` (plus `tar -tf` fallback for `.xz`/`.zst`/`.bz2`).
@@ -69,6 +69,7 @@ nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
 | `/` / `Esc` | Live filter current directory / clear filter |
 | `Ctrl-f` | Recursive fuzzy file finder |
 | `J` / `K` / `PgDn` / `PgUp` | Scroll text / archive / PDF preview |
+| `P` | Play / pause inline video preview |
 | `.` | Toggle hidden files |
 | `s` | Cycle sort mode (`name`, `size`, `mtime`, `ext`) |
 | `Space` / `v` | Toggle mark / clear marks |
