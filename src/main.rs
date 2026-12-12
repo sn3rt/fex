@@ -13,16 +13,17 @@ mod watcher;
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::event::{DisableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::Picker;
@@ -100,8 +101,82 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
+    let _ = terminal.backend_mut().flush();
+}
+
+fn reenter_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    // Reset terminal modes that interactive shells (zsh/bash) or editors may leave enabled
+    // (application cursor keys, application keypad, bracketed paste) before resuming TUI.
+    let backend = terminal.backend_mut();
+    let _ = backend.write_all(b"\x1b[?1l\x1b>");
+    let _ = execute!(backend, DisableBracketedPaste, EnterAlternateScreen);
+    let _ = backend.flush();
+
+    enable_raw_mode().context("failed to re-enable raw mode")?;
+    let _ = terminal.hide_cursor();
+    let _ = terminal.clear();
+
+    // Drain any stray buffered input events left over from the child process.
+    while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = crossterm::event::read();
+    }
+    Ok(())
+}
+
+struct TerminalInput {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    rx: mpsc::UnboundedReceiver<Event>,
+}
+
+impl TerminalInput {
+    fn spawn() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let handle = std::thread::spawn(move || {
+            while !stop_worker.load(Ordering::Relaxed) {
+                match crossterm::event::poll(Duration::from_millis(25)) {
+                    Ok(true) => match crossterm::event::read() {
+                        Ok(ev) => {
+                            if tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            stop,
+            handle: Some(handle),
+            rx,
+        }
+    }
+
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TerminalInput {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 #[tokio::main]
@@ -226,13 +301,14 @@ async fn run_app(
         let _ = apply_lua_commands(&mut app, &lua, &channels);
     }
 
-    let mut events = EventStream::new();
+    let mut input = TerminalInput::spawn();
     let mut watch_deadline: Option<Instant> = None;
 
     loop {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
 
         if app.should_quit {
+            let _ = channels.video_tx.send(VideoCommand::Stop);
             break;
         }
 
@@ -244,8 +320,8 @@ async fn run_app(
         };
 
         tokio::select! {
-            maybe_event = events.next() => {
-                let Some(Ok(event)) = maybe_event else {
+            maybe_event = input.rx.recv() => {
+                let Some(event) = maybe_event else {
                     break;
                 };
                 match event {
@@ -289,9 +365,11 @@ async fn run_app(
                             if needs_tty {
                                 let _ = channels.video_tx.send(VideoCommand::Stop);
                                 app.video_playing = false;
-                                drop(events);
+                                // Fully stop and join the input reader thread before handing
+                                // the TTY to a child shell or editor.
+                                input.stop_and_join();
                                 run_suspend_action(terminal, &mut app, action);
-                                events = EventStream::new();
+                                input = TerminalInput::spawn();
                                 if let Some(req) = app.make_preview_request() {
                                     let _ = channels.preview_tx.send(req);
                                 }
@@ -357,6 +435,7 @@ async fn run_app(
         }
     }
 
+    input.stop_and_join();
     Ok(app.cwd)
 }
 
@@ -868,10 +947,16 @@ fn run_suspend_action(
         SuspendAction::Open(spec) => {
             if spec.terminal {
                 restore_terminal(terminal);
-                let status = Command::new(&spec.program).args(&spec.args).status();
-                let _ = enable_raw_mode();
-                let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
-                let _ = terminal.clear();
+                let status = Command::new(&spec.program)
+                    .args(&spec.args)
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status();
+                if let Err(err) = reenter_terminal(terminal) {
+                    app.set_error(format!("Terminal restore error: {err}"));
+                    return;
+                }
 
                 match status {
                     Ok(s) if s.success() => {
@@ -919,10 +1004,17 @@ fn run_suspend_action(
             }
 
             restore_terminal(terminal);
-            let status = Command::new(&editor).arg(&tmp_path).status();
-            let _ = enable_raw_mode();
-            let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
-            let _ = terminal.clear();
+            let status = Command::new(&editor)
+                .arg(&tmp_path)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status();
+            if let Err(err) = reenter_terminal(terminal) {
+                let _ = std::fs::remove_file(&tmp_path);
+                app.set_error(format!("Terminal restore error: {err}"));
+                return;
+            }
 
             match status {
                 Ok(s) if s.success() => match std::fs::read_to_string(&tmp_path) {
@@ -952,10 +1044,14 @@ fn run_suspend_action(
             let status = Command::new(&shell)
                 .current_dir(&app.cwd)
                 .env("FEX_LEVEL", "1")
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
                 .status();
-            let _ = enable_raw_mode();
-            let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
-            let _ = terminal.clear();
+            if let Err(err) = reenter_terminal(terminal) {
+                app.set_error(format!("Terminal restore error: {err}"));
+                return;
+            }
 
             app.invalidate_dir_size_cache();
             let _ = app.reload_dir(None);
