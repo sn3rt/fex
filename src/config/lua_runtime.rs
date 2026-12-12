@@ -1,0 +1,1163 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use anyhow::{Context, Result, anyhow};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use mlua::chunk::ChunkMode;
+use mlua::{Function, Lua, Table, Value};
+
+use crate::config::{
+    CliOverrides, Config, PreviewConfig, ThemeConfig, default_config_root, parse_color,
+    parse_sort_mode,
+};
+use crate::fs_entry::{FileEntry, FileKind};
+use crate::input::Action;
+
+#[derive(Debug, Clone)]
+pub enum LuaHostCommand {
+    Cd(PathBuf),
+    Notify(String),
+    NotifyError(String),
+    Action(Action),
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyHookOutcome {
+    Pass,
+    Handled,
+    Action(Action),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenHookOutcome {
+    Pass,
+    Handled,
+    Command {
+        program: String,
+        args: Vec<String>,
+        terminal: bool,
+    },
+}
+
+pub struct LuaRuntime {
+    lua: Lua,
+    pending_commands: Rc<RefCell<Vec<LuaHostCommand>>>,
+    loaded_plugins: HashSet<PathBuf>,
+    pub startup_warnings: Vec<String>,
+}
+
+impl LuaRuntime {
+    pub fn load(cli: &CliOverrides) -> Result<(Self, Config)> {
+        let lua = Lua::new();
+        let pending_commands = Rc::new(RefCell::new(Vec::new()));
+
+        let mut runtime = Self {
+            lua,
+            pending_commands,
+            loaded_plugins: HashSet::new(),
+            startup_warnings: Vec::new(),
+        };
+
+        let user_root = resolve_user_root(cli);
+        runtime.init_fex_module(user_root.as_deref())?;
+
+        let mut config = Config::default();
+
+        if !cli.clean {
+            let init_path = resolve_init_path(cli, user_root.as_deref());
+            if let Some(ref path) = init_path {
+                if path.exists() {
+                    runtime.exec_init_file(path)?;
+                } else if cli.config_path.is_some() {
+                    return Err(anyhow!("config file not found: {}", path.display()));
+                }
+            }
+
+            if !cli.noplugin {
+                runtime.load_runtimepath_plugins()?;
+            }
+
+            runtime.read_settings(&mut config)?;
+        }
+
+        config.apply_cli_overrides(cli);
+        Ok((runtime, config))
+    }
+
+    fn init_fex_module(&self, user_root: Option<&Path>) -> Result<()> {
+        let fex = self.lua.create_table()?;
+        let keys = self.lua.create_table()?;
+        let openers = self.lua.create_table()?;
+        let on = self.lua.create_table()?;
+        let handlers = self.lua.create_table()?;
+
+        for event_name in ["cd", "select", "open", "key"] {
+            let list = self.lua.create_table()?;
+            handlers.set(event_name, list.clone())?;
+
+            let registrar = self
+                .lua
+                .create_function(move |_, func: Function| {
+                    let next_idx = list.raw_len() + 1;
+                    list.raw_set(next_idx, func)?;
+                    Ok(())
+                })
+                .context("failed to create event registrar")?;
+            on.set(event_name, registrar)?;
+        }
+
+        on.set("_handlers", handlers)?;
+        fex.set("on", on)?;
+        fex.set("keys", keys)?;
+        fex.set("openers", openers)?;
+
+        // Host commands that Lua callbacks can invoke to drive fex.
+        let cmds_cd = Rc::clone(&self.pending_commands);
+        fex.set(
+            "cd",
+            self.lua.create_function(move |_, path: String| {
+                cmds_cd
+                    .borrow_mut()
+                    .push(LuaHostCommand::Cd(expand_tilde(&path)));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_notify = Rc::clone(&self.pending_commands);
+        fex.set(
+            "notify",
+            self.lua.create_function(move |_, msg: String| {
+                cmds_notify.borrow_mut().push(LuaHostCommand::Notify(msg));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_err = Rc::clone(&self.pending_commands);
+        fex.set(
+            "notify_error",
+            self.lua.create_function(move |_, msg: String| {
+                cmds_err.borrow_mut().push(LuaHostCommand::NotifyError(msg));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_action = Rc::clone(&self.pending_commands);
+        fex.set(
+            "action",
+            self.lua.create_function(move |_, name: String| {
+                let Some(act) = parse_action_name(&name) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "unknown fex action: '{name}'"
+                    )));
+                };
+                cmds_action.borrow_mut().push(LuaHostCommand::Action(act));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_quit = Rc::clone(&self.pending_commands);
+        fex.set(
+            "quit",
+            self.lua.create_function(move |_, ()| {
+                cmds_quit.borrow_mut().push(LuaHostCommand::Quit);
+                Ok(())
+            })?,
+        )?;
+
+        fex.set(
+            "has_executable",
+            self.lua
+                .create_function(|_, name: String| Ok(executable_on_path(&name)))?,
+        )?;
+
+        // Build initial Neovim-style runtimepath: system -> user -> pack/*/start/* -> after roots.
+        let rtp_roots = build_initial_runtimepath(user_root);
+        let rtp_table = self.lua.create_table()?;
+        for (i, root) in rtp_roots.iter().enumerate() {
+            rtp_table.raw_set(i + 1, root.to_string_lossy().into_owned())?;
+        }
+        fex.set("runtimepath", rtp_table)?;
+        self.register_lua_search_paths(&rtp_roots)?;
+
+        // Park the module table in package.loaded["fex"] before running any user chunk.
+        let package: Table = self.lua.globals().get("package")?;
+        let loaded: Table = package.get("loaded")?;
+        loaded.set("fex", fex)?;
+
+        Ok(())
+    }
+
+    fn fex_module(&self) -> Result<Table> {
+        let package: Table = self.lua.globals().get("package")?;
+        let loaded: Table = package.get("loaded")?;
+        Ok(loaded.get("fex")?)
+    }
+
+    fn register_lua_search_paths(&self, roots: &[PathBuf]) -> Result<()> {
+        let package: Table = self.lua.globals().get("package")?;
+        let current: String = package.get("path").unwrap_or_default();
+        let mut additions = Vec::new();
+        for root in roots {
+            let lua_dir = root.join("lua");
+            let p1 = format!("{}/?.lua", lua_dir.display());
+            let p2 = format!("{}/?/init.lua", lua_dir.display());
+            if !current.contains(&p1) && !additions.contains(&p1) {
+                additions.push(p1);
+            }
+            if !current.contains(&p2) && !additions.contains(&p2) {
+                additions.push(p2);
+            }
+        }
+        if !additions.is_empty() {
+            let combined = if current.is_empty() {
+                additions.join(";")
+            } else {
+                format!("{};{current}", additions.join(";"))
+            };
+            package.set("path", combined)?;
+        }
+        Ok(())
+    }
+
+    fn exec_init_file(&self, path: &Path) -> Result<()> {
+        let source = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config {}", path.display()))?;
+        let chunk_name = format!("@{}", path.display());
+        // Load strictly as text source (never bytecode) and discard any return value (Rule 3).
+        let _: Value = self
+            .lua
+            .load(&source)
+            .set_name(&chunk_name)
+            .set_mode(ChunkMode::Text)
+            .eval()
+            .map_err(|err| anyhow!("error loading {}: {err}", path.display()))?;
+        Ok(())
+    }
+
+    fn load_runtimepath_plugins(&mut self) -> Result<()> {
+        let rtp = self.current_runtimepath()?;
+        let expanded = expand_runtimepath_with_packages(&rtp);
+        self.register_lua_search_paths(&expanded)?;
+
+        let (normal_roots, after_roots): (Vec<_>, Vec<_>) = expanded
+            .into_iter()
+            .partition(|p| p.file_name().and_then(|n| n.to_str()) != Some("after"));
+
+        for root in normal_roots.into_iter().chain(after_roots) {
+            let plugin_dir = root.join("plugin");
+            if !plugin_dir.is_dir() {
+                continue;
+            }
+            for file in discover_lua_files_sorted(&plugin_dir) {
+                let canon = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                if !self.loaded_plugins.insert(canon) {
+                    continue;
+                }
+                if let Err(err) = self.exec_plugin_file(&file) {
+                    self.startup_warnings
+                        .push(format!("plugin {}: {err}", file.display()));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn current_runtimepath(&self) -> Result<Vec<PathBuf>> {
+        let fex = self.fex_module()?;
+        let Ok(rtp) = fex.get::<Table>("runtimepath") else {
+            return Ok(Vec::new());
+        };
+        let mut roots = Vec::new();
+        for entry in rtp.sequence_values::<String>() {
+            if let Ok(s) = entry
+                && !s.is_empty()
+            {
+                roots.push(expand_tilde(&s));
+            }
+        }
+        Ok(roots)
+    }
+
+    fn exec_plugin_file(&self, path: &Path) -> Result<()> {
+        let source = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let chunk_name = format!("@{}", path.display());
+        let _: Value = self
+            .lua
+            .load(&source)
+            .set_name(&chunk_name)
+            .set_mode(ChunkMode::Text)
+            .eval()
+            .map_err(|err| anyhow!("{err}"))?;
+        Ok(())
+    }
+
+    fn read_settings(&mut self, config: &mut Config) -> Result<()> {
+        let fex = self.fex_module()?;
+
+        // Missing key means unset (Rule 1): only overwrite when explicitly assigned.
+        if let Value::Boolean(b) = fex.get::<Value>("show_hidden")? {
+            config.show_hidden = b;
+        }
+        if let Value::String(s) = fex.get::<Value>("sort")? {
+            let raw = s.to_str()?;
+            if let Some(mode) = parse_sort_mode(&raw) {
+                config.sort_mode = mode;
+            } else {
+                self.startup_warnings
+                    .push(format!("unknown fex.sort value '{raw}'"));
+            }
+        }
+        if let Value::Integer(n) = fex.get::<Value>("pane_ratio")? {
+            config.pane_ratio = (n as u16).clamp(15, 85);
+        }
+        if let Value::String(s) = fex.get::<Value>("editor")? {
+            let val = s.to_str()?.trim().to_string();
+            if !val.is_empty() {
+                config.editor = Some(val);
+            }
+        }
+        if let Value::String(s) = fex.get::<Value>("opener")? {
+            let val = s.to_str()?.trim().to_string();
+            if !val.is_empty() {
+                config.opener = Some(val);
+            }
+        }
+
+        if let Value::Table(preview_tbl) = fex.get::<Value>("preview")? {
+            read_preview_config(&preview_tbl, &mut config.preview)?;
+        }
+        if let Value::Table(theme_tbl) = fex.get::<Value>("theme")? {
+            read_theme_config(&theme_tbl, &mut config.theme, &mut self.startup_warnings)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn drain_commands(&self) -> Vec<LuaHostCommand> {
+        std::mem::take(&mut *self.pending_commands.borrow_mut())
+    }
+
+    pub fn dispatch_cd(&self, cwd: &Path, prev: &Path) -> Vec<String> {
+        let mut errors = Vec::new();
+        let Ok(handlers) = self.event_handlers("cd") else {
+            return errors;
+        };
+        if handlers.is_empty() {
+            return errors;
+        }
+
+        // Build argument table once and reuse across all handlers (five-rules.md).
+        let Ok(ev) = self.lua.create_table() else {
+            return errors;
+        };
+        let _ = ev.set("cwd", cwd.to_string_lossy().into_owned());
+        let _ = ev.set("prev", prev.to_string_lossy().into_owned());
+
+        for (idx, func) in handlers.into_iter().enumerate() {
+            if let Err(err) = func.call::<Value>(ev.clone()) {
+                errors.push(format!("on.cd #{}: {err}", idx + 1));
+            }
+        }
+        errors
+    }
+
+    pub fn dispatch_select(&self, entry: &FileEntry) -> Vec<String> {
+        let mut errors = Vec::new();
+        let Ok(handlers) = self.event_handlers("select") else {
+            return errors;
+        };
+        if handlers.is_empty() {
+            return errors;
+        }
+
+        let Ok(ev) = self.build_entry_table(entry) else {
+            return errors;
+        };
+
+        for (idx, func) in handlers.into_iter().enumerate() {
+            if let Err(err) = func.call::<Value>(ev.clone()) {
+                errors.push(format!("on.select #{}: {err}", idx + 1));
+            }
+        }
+        errors
+    }
+
+    pub fn dispatch_key(
+        &self,
+        key: KeyEvent,
+        cwd: &Path,
+        selected: Option<&FileEntry>,
+    ) -> (KeyHookOutcome, Vec<String>) {
+        let mut errors = Vec::new();
+        let key_name = format_key_event(key);
+
+        // 1. Run repeatable fex.on.key list handlers (nil = carry on, table = override).
+        if let Ok(handlers) = self.event_handlers("key")
+            && !handlers.is_empty()
+            && let Ok(ev) = self.build_key_table(key, &key_name, cwd, selected)
+        {
+            for (idx, func) in handlers.into_iter().enumerate() {
+                match func.call::<Value>(ev.clone()) {
+                    Ok(Value::Nil) => {}
+                    Ok(Value::Table(tbl)) => {
+                        if let Some(outcome) = parse_key_hook_table(&tbl) {
+                            return (outcome, errors);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => errors.push(format!("on.key #{}: {err}", idx + 1)),
+                }
+            }
+        }
+
+        // 2. Check keyed map fex.keys[key_name] (idempotent replacement).
+        if let Ok(fex) = self.fex_module()
+            && let Ok(keys_tbl) = fex.get::<Table>("keys")
+            && let Ok(val) = keys_tbl.get::<Value>(key_name.as_str())
+        {
+            match val {
+                Value::Nil => {}
+                Value::String(s) => {
+                    if let Ok(raw) = s.to_str() {
+                        if let Some(action) = parse_action_name(&raw) {
+                            return (KeyHookOutcome::Action(action), errors);
+                        }
+                        errors.push(format!("keys['{key_name}']: unknown action '{raw}'"));
+                        return (KeyHookOutcome::Handled, errors);
+                    }
+                }
+                Value::Function(func) => {
+                    if let Ok(ev) = self.build_key_table(key, &key_name, cwd, selected) {
+                        match func.call::<Value>(ev) {
+                            Ok(Value::Table(tbl)) => {
+                                if let Some(outcome) = parse_key_hook_table(&tbl) {
+                                    return (outcome, errors);
+                                }
+                                return (KeyHookOutcome::Handled, errors);
+                            }
+                            Ok(_) => return (KeyHookOutcome::Handled, errors),
+                            Err(err) => {
+                                errors.push(format!("keys['{key_name}']: {err}"));
+                                return (KeyHookOutcome::Handled, errors);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    errors.push(format!(
+                        "keys['{key_name}']: expected function or action string"
+                    ));
+                    return (KeyHookOutcome::Handled, errors);
+                }
+            }
+        }
+
+        (KeyHookOutcome::Pass, errors)
+    }
+
+    pub fn dispatch_open(&self, entry: &FileEntry) -> (OpenHookOutcome, Vec<String>) {
+        let mut errors = Vec::new();
+        let Ok(ev) = self.build_entry_table(entry) else {
+            return (OpenHookOutcome::Pass, errors);
+        };
+
+        // 1. Run repeatable fex.on.open list handlers (nil = carry on, table = override).
+        if let Ok(handlers) = self.event_handlers("open") {
+            for (idx, func) in handlers.into_iter().enumerate() {
+                match func.call::<Value>(ev.clone()) {
+                    Ok(Value::Nil) => {}
+                    Ok(Value::Table(tbl)) => {
+                        if let Some(outcome) = parse_open_hook_table(&tbl, entry) {
+                            return (outcome, errors);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => errors.push(format!("on.open #{}: {err}", idx + 1)),
+                }
+            }
+        }
+
+        // 2. Check keyed map fex.openers[ext] then fex.openers[kind].
+        if let Ok(fex) = self.fex_module()
+            && let Ok(openers_tbl) = fex.get::<Table>("openers")
+        {
+            let mut lookup_keys = Vec::with_capacity(2);
+            if let Some(ext) = entry.path.extension().and_then(|e| e.to_str()) {
+                lookup_keys.push(ext.to_ascii_lowercase());
+            }
+            lookup_keys.push(entry.kind.label().to_ascii_lowercase());
+
+            for key in lookup_keys {
+                let Ok(val) = openers_tbl.get::<Value>(key.as_str()) else {
+                    continue;
+                };
+                match val {
+                    Value::Nil => continue,
+                    Value::String(s) => {
+                        if let Ok(program) = s.to_str() {
+                            return (
+                                OpenHookOutcome::Command {
+                                    program: program.to_string(),
+                                    args: vec![entry.path.to_string_lossy().into_owned()],
+                                    terminal: entry.kind == FileKind::Text,
+                                },
+                                errors,
+                            );
+                        }
+                    }
+                    Value::Table(tbl) => {
+                        if let Some(outcome) = parse_open_hook_table(&tbl, entry) {
+                            return (outcome, errors);
+                        }
+                    }
+                    Value::Function(func) => match func.call::<Value>(ev.clone()) {
+                        Ok(Value::Nil) => {}
+                        Ok(Value::Table(tbl)) => {
+                            if let Some(outcome) = parse_open_hook_table(&tbl, entry) {
+                                return (outcome, errors);
+                            }
+                            return (OpenHookOutcome::Handled, errors);
+                        }
+                        Ok(_) => return (OpenHookOutcome::Handled, errors),
+                        Err(err) => {
+                            errors.push(format!("openers['{key}']: {err}"));
+                            return (OpenHookOutcome::Handled, errors);
+                        }
+                    },
+                    _ => {
+                        errors.push(format!(
+                            "openers['{key}']: expected string, table, or function"
+                        ));
+                        return (OpenHookOutcome::Handled, errors);
+                    }
+                }
+            }
+        }
+
+        (OpenHookOutcome::Pass, errors)
+    }
+
+    fn event_handlers(&self, event_name: &str) -> Result<Vec<Function>> {
+        let fex = self.fex_module()?;
+        let on: Table = fex.get("on")?;
+        let handlers: Table = on.get("_handlers")?;
+        let list: Table = handlers.get(event_name)?;
+        let funcs = list.sequence_values::<Function>().flatten().collect();
+        Ok(funcs)
+    }
+
+    fn build_entry_table(&self, entry: &FileEntry) -> mlua::Result<Table> {
+        let tbl = self.lua.create_table()?;
+        tbl.set("path", entry.path.to_string_lossy().into_owned())?;
+        tbl.set("name", entry.name.clone())?;
+        tbl.set("kind", entry.kind.label().to_ascii_lowercase())?;
+        tbl.set("is_dir", entry.is_dir)?;
+        tbl.set("is_symlink", entry.is_symlink)?;
+        tbl.set("size", entry.size)?;
+        if let Some(ext) = entry.path.extension().and_then(|e| e.to_str()) {
+            tbl.set("ext", ext.to_ascii_lowercase())?;
+        }
+        Ok(tbl)
+    }
+
+    fn build_key_table(
+        &self,
+        key: KeyEvent,
+        key_name: &str,
+        cwd: &Path,
+        selected: Option<&FileEntry>,
+    ) -> mlua::Result<Table> {
+        let tbl = self.lua.create_table()?;
+        tbl.set("key", key_name)?;
+        tbl.set("ctrl", key.modifiers.contains(KeyModifiers::CONTROL))?;
+        tbl.set("alt", key.modifiers.contains(KeyModifiers::ALT))?;
+        tbl.set("shift", key.modifiers.contains(KeyModifiers::SHIFT))?;
+        tbl.set("cwd", cwd.to_string_lossy().into_owned())?;
+        if let Some(entry) = selected {
+            tbl.set("selected", self.build_entry_table(entry)?)?;
+        }
+        Ok(tbl)
+    }
+}
+
+fn parse_key_hook_table(tbl: &Table) -> Option<KeyHookOutcome> {
+    if let Ok(Value::String(act)) = tbl.get::<Value>("action")
+        && let Ok(raw) = act.to_str()
+        && let Some(action) = parse_action_name(&raw)
+    {
+        return Some(KeyHookOutcome::Action(action));
+    }
+    if let Ok(Value::Boolean(true)) = tbl.get::<Value>("handled") {
+        return Some(KeyHookOutcome::Handled);
+    }
+    None
+}
+
+fn parse_open_hook_table(tbl: &Table, entry: &FileEntry) -> Option<OpenHookOutcome> {
+    if let Ok(Value::Boolean(true)) = tbl.get::<Value>("handled") {
+        return Some(OpenHookOutcome::Handled);
+    }
+    let Ok(Value::String(cmd)) = tbl.get::<Value>("command") else {
+        return None;
+    };
+    let program = cmd.to_str().ok()?.to_string();
+    let mut args = Vec::new();
+    let mut has_explicit_args = false;
+    if let Ok(Value::Table(args_tbl)) = tbl.get::<Value>("args") {
+        has_explicit_args = true;
+        args.extend(args_tbl.sequence_values::<String>().flatten());
+    }
+    let path_str = entry.path.to_string_lossy().into_owned();
+    let should_append_path = !has_explicit_args
+        || (!args.iter().any(|a| a == &path_str)
+            && tbl.get::<Value>("append_path").ok() != Some(Value::Boolean(false)));
+    if should_append_path {
+        args.push(path_str);
+    }
+
+    let terminal = match tbl.get::<Value>("terminal").ok() {
+        Some(Value::Boolean(b)) => b,
+        _ => false,
+    };
+
+    Some(OpenHookOutcome::Command {
+        program,
+        args,
+        terminal,
+    })
+}
+
+fn read_preview_config(tbl: &Table, preview: &mut PreviewConfig) -> Result<()> {
+    if let Value::Integer(n) = tbl.get::<Value>("max_lines")?
+        && n > 0
+    {
+        preview.max_lines = n as usize;
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("max_bytes")?
+        && n > 0
+    {
+        preview.max_bytes = n as usize;
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("debounce_ms")?
+        && n >= 0
+    {
+        preview.debounce_ms = n as u64;
+    }
+    if let Value::String(s) = tbl.get::<Value>("syntax_theme")? {
+        let name = s.to_str()?.trim().to_string();
+        if !name.is_empty() {
+            preview.syntax_theme = name;
+        }
+    }
+    Ok(())
+}
+
+fn read_theme_config(
+    tbl: &Table,
+    theme: &mut ThemeConfig,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let fields: [(&str, &mut ratatui::style::Color); 10] = [
+        ("border", &mut theme.border),
+        ("header_bg", &mut theme.header_bg),
+        ("selected_bg", &mut theme.selected_bg),
+        ("dir", &mut theme.dir),
+        ("symlink", &mut theme.symlink),
+        ("image", &mut theme.image),
+        ("video", &mut theme.video),
+        ("audio", &mut theme.audio),
+        ("archive", &mut theme.archive),
+        ("executable", &mut theme.executable),
+    ];
+
+    for (name, slot) in fields {
+        if let Value::String(s) = tbl.get::<Value>(name)? {
+            let raw = s.to_str()?;
+            if let Some(color) = parse_color(&raw) {
+                *slot = color;
+            } else {
+                warnings.push(format!("invalid fex.theme.{name} color '{raw}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_user_root(cli: &CliOverrides) -> Option<PathBuf> {
+    if let Some(ref cfg_path) = cli.config_path {
+        return cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| Some(PathBuf::from(".")));
+    }
+    default_config_root()
+}
+
+fn resolve_init_path(cli: &CliOverrides, user_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(ref explicit) = cli.config_path {
+        return Some(explicit.clone());
+    }
+    user_root.map(|r| r.join("init.lua"))
+}
+
+fn build_initial_runtimepath(user_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut base_roots = vec![PathBuf::from("/etc/xdg/fex")];
+    if let Some(root) = user_root {
+        base_roots.push(root.to_path_buf());
+    }
+    expand_runtimepath_with_packages(&base_roots)
+}
+
+fn expand_runtimepath_with_packages(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut normal = Vec::new();
+    let mut after = Vec::new();
+
+    for root in roots {
+        if root.file_name().and_then(|n| n.to_str()) == Some("after") {
+            push_unique(&mut after, root.clone());
+            continue;
+        }
+        push_unique(&mut normal, root.clone());
+
+        // Discover Neovim-style pack/<group>/start/<plugin> packages.
+        let pack_dir = root.join("pack");
+        if let Ok(groups) = fs::read_dir(&pack_dir) {
+            let mut group_paths: Vec<PathBuf> = groups
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            group_paths.sort();
+
+            for group in group_paths {
+                let start_dir = group.join("start");
+                if let Ok(plugins) = fs::read_dir(&start_dir) {
+                    let mut plugin_paths: Vec<PathBuf> = plugins
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    plugin_paths.sort();
+
+                    for pkg in plugin_paths {
+                        let pkg_after = pkg.join("after");
+                        push_unique(&mut normal, pkg);
+                        if pkg_after.is_dir() {
+                            push_unique(&mut after, pkg_after);
+                        }
+                    }
+                }
+            }
+        }
+
+        let root_after = root.join("after");
+        if root_after.is_dir() {
+            push_unique(&mut after, root_after);
+        }
+    }
+
+    normal.extend(after);
+    normal
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, item: PathBuf) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn discover_lua_files_sorted(dir: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return result;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+
+    for path in paths {
+        if path.is_dir() {
+            result.extend(discover_lua_files_sorted(&path));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
+            result.push(path);
+        }
+    }
+    result
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(raw)
+}
+
+fn executable_on_path(name: &str) -> bool {
+    if name.contains('/') {
+        let p = Path::new(name);
+        return p.is_file();
+    }
+    let Ok(path_var) = std::env::var("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn format_key_event(key: KeyEvent) -> String {
+    let mut prefix = String::new();
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        prefix.push_str("ctrl-");
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        prefix.push_str("alt-");
+    }
+
+    let code_str = match key.code {
+        KeyCode::Char(' ') => "space".to_string(),
+        KeyCode::Char(c) => {
+            if !prefix.is_empty() {
+                c.to_ascii_lowercase().to_string()
+            } else {
+                c.to_string()
+            }
+        }
+        KeyCode::Enter => "enter".to_string(),
+        KeyCode::Esc => "esc".to_string(),
+        KeyCode::Tab => "tab".to_string(),
+        KeyCode::BackTab => "shift-tab".to_string(),
+        KeyCode::Backspace => "backspace".to_string(),
+        KeyCode::Delete => "delete".to_string(),
+        KeyCode::Up => "up".to_string(),
+        KeyCode::Down => "down".to_string(),
+        KeyCode::Left => "left".to_string(),
+        KeyCode::Right => "right".to_string(),
+        KeyCode::Home => "home".to_string(),
+        KeyCode::End => "end".to_string(),
+        KeyCode::PageUp => "pageup".to_string(),
+        KeyCode::PageDown => "pagedown".to_string(),
+        KeyCode::F(n) => format!("f{n}"),
+        _ => return String::new(),
+    };
+
+    format!("{prefix}{code_str}")
+}
+
+pub fn parse_action_name(name: &str) -> Option<Action> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "quit" => Some(Action::Quit),
+        "move_down" | "down" => Some(Action::Move(1)),
+        "move_up" | "up" => Some(Action::Move(-1)),
+        "half_page_down" => Some(Action::Move(15)),
+        "half_page_up" => Some(Action::Move(-15)),
+        "top" => Some(Action::JumpTop),
+        "bottom" => Some(Action::JumpBottom),
+        "enter" | "open" => Some(Action::EnterOrOpen),
+        "parent" => Some(Action::GoParent),
+        "home" => Some(Action::GoHome),
+        "toggle_hidden" => Some(Action::ToggleHidden),
+        "cycle_sort" => Some(Action::CycleSort),
+        "mark" | "toggle_mark" => Some(Action::ToggleMark),
+        "clear_marks" => Some(Action::ClearMarks),
+        "yank" | "copy" => Some(Action::YankCopy),
+        "cut" => Some(Action::YankCut),
+        "paste" => Some(Action::Paste),
+        "delete" => Some(Action::StartDelete),
+        "rename" => Some(Action::StartRename),
+        "new_file" => Some(Action::StartNewFile),
+        "new_dir" => Some(Action::StartNewDir),
+        "scroll_preview_down" => Some(Action::ScrollPreview(8)),
+        "scroll_preview_up" => Some(Action::ScrollPreview(-8)),
+        "help" => Some(Action::ToggleHelp),
+        "refresh" => Some(Action::Refresh),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Color;
+    use tempfile::TempDir;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn loads_registration_config_and_leaves_unmentioned_settings_alone() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r##"
+local fex = require("fex")
+
+fex.show_hidden = true
+fex.sort = "size"
+fex.pane_ratio = 35
+fex.preview = {
+  max_lines = 120,
+  syntax_theme = "InspiredGitHub",
+}
+fex.theme = {
+  dir = "#89b4fa",
+  border = "cyan",
+}
+fex.keys["f4"] = "toggle_hidden"
+"##,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty());
+        assert!(cfg.show_hidden);
+        assert_eq!(cfg.sort_mode, crate::fs_entry::SortMode::Size);
+        assert_eq!(cfg.pane_ratio, 35);
+        assert_eq!(cfg.preview.max_lines, 120);
+        // Unmentioned nested setting stays at default (Rule 1).
+        assert_eq!(cfg.preview.max_bytes, 256 * 1024);
+        assert_eq!(cfg.preview.syntax_theme, "InspiredGitHub");
+        assert_eq!(cfg.theme.dir, Color::Rgb(0x89, 0xb4, 0xfa));
+        assert_eq!(cfg.theme.border, Color::Cyan);
+        assert_eq!(cfg.editor, None);
+
+        let (outcome, errs) =
+            rt.dispatch_key(key(KeyCode::F(4), KeyModifiers::NONE), dir.path(), None);
+        assert!(errs.is_empty());
+        assert_eq!(outcome, KeyHookOutcome::Action(Action::ToggleHidden));
+    }
+
+    #[test]
+    fn init_lua_error_is_fatal_and_reports_file_and_line() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(&init, "local fex = require('fex')\nerror('boom')\n").unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init.clone()),
+            noplugin: true,
+            ..Default::default()
+        };
+        let err = match LuaRuntime::load(&cli) {
+            Ok(_) => panic!("expected init.lua error to be fatal"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("init.lua:2"), "unexpected error: {err}");
+        assert!(err.contains("boom"));
+    }
+
+    #[test]
+    fn handler_errors_are_isolated_and_remaining_handlers_run() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r#"
+local fex = require("fex")
+
+fex.on.cd(function(ev)
+  fex.notify("first:" .. ev.cwd)
+end)
+
+fex.on.cd(function()
+  error("broken handler")
+end)
+
+fex.on.cd(function(ev)
+  fex.notify("third:" .. ev.prev)
+end)
+"#,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, _) = LuaRuntime::load(&cli).unwrap();
+        let errs = rt.dispatch_cd(Path::new("/tmp/a"), Path::new("/tmp/b"));
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("on.cd #2"));
+
+        let cmds = rt.drain_commands();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(&cmds[0], LuaHostCommand::Notify(s) if s == "first:/tmp/a"));
+        assert!(matches!(&cmds[1], LuaHostCommand::Notify(s) if s == "third:/tmp/b"));
+    }
+
+    #[test]
+    fn runtimepath_discovers_lua_plugin_pack_and_after_in_order() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("lua")).unwrap();
+        fs::create_dir_all(root.join("plugin")).unwrap();
+        fs::create_dir_all(root.join("pack/bundle/start/myplug/plugin")).unwrap();
+        fs::create_dir_all(root.join("after/plugin")).unwrap();
+
+        // lua/ helper is required, never auto-run.
+        fs::write(
+            root.join("lua/helper.lua"),
+            r#"
+local M = {}
+M.tag = "from-helper"
+return M
+"#,
+        )
+        .unwrap();
+
+        // Broken plugin must be reported without stopping subsequent plugins.
+        fs::write(root.join("plugin/01_bad.lua"), "error('plugin broke')\n").unwrap();
+
+        fs::write(
+            root.join("plugin/02_good.lua"),
+            r#"
+local fex = require("fex")
+local h = require("helper")
+fex.keys["f5"] = "refresh"
+fex.notify("plugin:" .. h.tag)
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("pack/bundle/start/myplug/plugin/pkg.lua"),
+            r#"
+local fex = require("fex")
+fex.keys["f5"] = "cycle_sort"
+fex.notify("pack")
+"#,
+        )
+        .unwrap();
+
+        // after/ runs last and overrides the keyed binding idempotently.
+        fs::write(
+            root.join("after/plugin/override.lua"),
+            r#"
+local fex = require("fex")
+fex.keys["f5"] = "toggle_hidden"
+fex.notify("after")
+"#,
+        )
+        .unwrap();
+
+        let init = root.join("init.lua");
+        fs::write(&init, "local fex = require('fex')\nfex.notify('init')\n").unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            ..Default::default()
+        };
+        let (rt, _) = LuaRuntime::load(&cli).unwrap();
+        assert_eq!(rt.startup_warnings.len(), 1);
+        assert!(rt.startup_warnings[0].contains("01_bad.lua"));
+
+        let msgs: Vec<String> = rt
+            .drain_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                LuaHostCommand::Notify(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec!["init", "plugin:from-helper", "pack", "after"]);
+
+        let (outcome, errs) = rt.dispatch_key(key(KeyCode::F(5), KeyModifiers::NONE), root, None);
+        assert!(errs.is_empty());
+        assert_eq!(outcome, KeyHookOutcome::Action(Action::ToggleHidden));
+    }
+
+    #[test]
+    fn open_hooks_and_keyed_openers_follow_return_contract() {
+        let dir = TempDir::new().unwrap();
+        let pdf = dir.path().join("doc.pdf");
+        fs::write(&pdf, "%PDF-1.7").unwrap();
+        let entry = FileEntry::from_path(pdf.clone()).unwrap();
+
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r#"
+local fex = require("fex")
+
+fex.on.open(function(e)
+  if e.ext == "txt" then
+    return { command = "less", terminal = true }
+  end
+  -- nil means not mine, carry on
+end)
+
+fex.openers["pdf"] = { command = "zathura", args = { "--fork" }, terminal = false }
+"#,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, _) = LuaRuntime::load(&cli).unwrap();
+        let (outcome, errs) = rt.dispatch_open(&entry);
+        assert!(errs.is_empty());
+        assert_eq!(
+            outcome,
+            OpenHookOutcome::Command {
+                program: "zathura".to_string(),
+                args: vec!["--fork".to_string(), pdf.to_string_lossy().into_owned()],
+                terminal: false,
+            }
+        );
+    }
+
+    #[test]
+    fn bytecode_chunks_are_rejected() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        // Lua 5.4 bytecode signature: \x1bLua
+        fs::write(&init, b"\x1bLua\x54\x00").unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        assert!(LuaRuntime::load(&cli).is_err());
+    }
+
+    #[test]
+    fn example_init_lua_loads_cleanly() {
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/init.lua");
+        let cli = CliOverrides {
+            config_path: Some(example),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
+        assert_eq!(cfg.pane_ratio, 45);
+        assert_eq!(cfg.preview.max_lines, 300);
+    }
+}

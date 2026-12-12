@@ -1,0 +1,179 @@
+pub mod lua_runtime;
+
+use std::path::PathBuf;
+
+use ratatui::style::Color;
+
+use crate::fs_entry::SortMode;
+
+#[derive(Debug, Clone)]
+pub struct PreviewConfig {
+    pub max_lines: usize,
+    pub max_bytes: usize,
+    pub debounce_ms: u64,
+    pub syntax_theme: String,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            max_lines: 300,
+            max_bytes: 256 * 1024,
+            debounce_ms: 35,
+            syntax_theme: "base16-ocean.dark".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeConfig {
+    pub border: Color,
+    pub header_bg: Color,
+    pub selected_bg: Color,
+    pub dir: Color,
+    pub symlink: Color,
+    pub image: Color,
+    pub video: Color,
+    pub audio: Color,
+    pub archive: Color,
+    pub executable: Color,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            border: Color::Rgb(80, 95, 115),
+            header_bg: Color::Rgb(24, 28, 36),
+            selected_bg: Color::Rgb(42, 52, 68),
+            dir: Color::LightBlue,
+            symlink: Color::Cyan,
+            image: Color::Magenta,
+            video: Color::LightMagenta,
+            audio: Color::LightCyan,
+            archive: Color::Yellow,
+            executable: Color::LightGreen,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub show_hidden: bool,
+    pub sort_mode: SortMode,
+    pub pane_ratio: u16,
+    pub editor: Option<String>,
+    pub opener: Option<String>,
+    pub preview: PreviewConfig,
+    pub theme: ThemeConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            show_hidden: false,
+            sort_mode: SortMode::Name,
+            pane_ratio: 45,
+            editor: None,
+            opener: None,
+            preview: PreviewConfig::default(),
+            theme: ThemeConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CliOverrides {
+    pub config_path: Option<PathBuf>,
+    pub noplugin: bool,
+    pub clean: bool,
+    pub show_hidden: Option<bool>,
+    pub sort_mode: Option<SortMode>,
+}
+
+impl Config {
+    pub fn apply_cli_overrides(&mut self, cli: &CliOverrides) {
+        if let Some(show_hidden) = cli.show_hidden {
+            self.show_hidden = show_hidden;
+        }
+        if let Some(sort_mode) = cli.sort_mode {
+            self.sort_mode = sort_mode;
+        }
+    }
+}
+
+pub fn parse_sort_mode(raw: &str) -> Option<SortMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "name" => Some(SortMode::Name),
+        "size" => Some(SortMode::Size),
+        "mtime" | "modified" => Some(SortMode::Modified),
+        "ext" | "extension" => Some(SortMode::Extension),
+        _ => None,
+    }
+}
+
+pub fn parse_color(raw: &str) -> Option<Color> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(Color::Rgb(r, g, b));
+    }
+
+    match s.to_ascii_lowercase().as_str() {
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "gray" | "grey" => Some(Color::Gray),
+        "dark_gray" | "darkgray" | "dark_grey" => Some(Color::DarkGray),
+        "light_red" | "lightred" => Some(Color::LightRed),
+        "light_green" | "lightgreen" => Some(Color::LightGreen),
+        "light_yellow" | "lightyellow" => Some(Color::LightYellow),
+        "light_blue" | "lightblue" => Some(Color::LightBlue),
+        "light_magenta" | "lightmagenta" => Some(Color::LightMagenta),
+        "light_cyan" | "lightcyan" => Some(Color::LightCyan),
+        "white" => Some(Color::White),
+        _ => None,
+    }
+}
+
+pub fn default_config_root() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("fex"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".config").join("fex"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_and_named_colors() {
+        assert_eq!(parse_color("#89b4fa"), Some(Color::Rgb(0x89, 0xb4, 0xfa)));
+        assert_eq!(parse_color("cyan"), Some(Color::Cyan));
+        assert_eq!(parse_color("light_green"), Some(Color::LightGreen));
+        assert_eq!(parse_color("not-a-color"), None);
+    }
+
+    #[test]
+    fn parses_sort_modes() {
+        assert_eq!(parse_sort_mode("name"), Some(SortMode::Name));
+        assert_eq!(parse_sort_mode("mtime"), Some(SortMode::Modified));
+        assert_eq!(parse_sort_mode("ext"), Some(SortMode::Extension));
+        assert_eq!(parse_sort_mode("unknown"), None);
+    }
+}

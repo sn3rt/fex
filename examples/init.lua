@@ -1,0 +1,80 @@
+-- Copy to ~/.config/fex/init.lua (or pass with: fex --config ./examples/init.lua)
+--
+-- Registration-style config:
+--   1. Assign settings onto `fex` (omitted settings keep defaults / env / CLI flags).
+--   2. Register behaviour with keyed maps (`fex.keys`, `fex.openers`) or repeatable
+--      event registrars (`fex.on.cd`, `fex.on.select`, `fex.on.open`, `fex.on.key`).
+--   3. Return nothing — compute, branch, and probe the host freely.
+
+local fex = require("fex")
+
+-- Settings (Rule 1: assign; nested data stays nested)
+fex.show_hidden = false
+fex.sort = "name"          -- "name" | "size" | "mtime" | "ext"
+fex.pane_ratio = 45        -- left pane percentage (15..85)
+
+if fex.has_executable("nvim") then
+  fex.editor = "nvim"
+end
+
+fex.preview = {
+  max_lines = 300,
+  max_bytes = 262144,
+  debounce_ms = 35,
+  syntax_theme = "base16-ocean.dark",
+}
+
+fex.theme = {
+  border = "#505f73",
+  header_bg = "#181c24",
+  selected_bg = "#2a3444",
+  dir = "#89b4fa",
+  symlink = "#89dceb",
+  image = "#cba6f7",
+  video = "#f5c2e7",
+  audio = "#94e2d5",
+  archive = "#f9e2af",
+  executable = "#a6e3a1",
+}
+
+-- Keyed bindings (Rule 2: idempotent map; later assignment replaces earlier)
+fex.keys["f4"] = "toggle_hidden"
+fex.keys["ctrl-h"] = "toggle_hidden"
+fex.keys["alt-p"] = function()
+  fex.cd("~/Projects")
+end
+
+-- Keyed openers by extension or kind, degrading to what is installed (Rule 3)
+if fex.has_executable("mpv") then
+  fex.openers["video"] = { command = "mpv", args = { "--keep-open=yes" }, terminal = false }
+end
+
+if fex.has_executable("imv") then
+  fex.openers["image"] = "imv"
+end
+
+if fex.has_executable("zathura") then
+  fex.openers["pdf"] = "zathura"
+end
+
+-- Repeatable event handlers (Rule 2 & Rule 5)
+-- Pure side-effect events: return value ignored.
+fex.on.cd(function(ev)
+  -- Uncomment to show directory changes in the status bar:
+  -- fex.notify("Entered " .. ev.cwd)
+  local _ = ev
+end)
+
+-- Interceptor events: return nil to carry on, or a table to override.
+fex.on.open(function(entry)
+  if entry.ext == "log" and fex.has_executable("less") then
+    return { command = "less", args = { "+G" }, terminal = true }
+  end
+  -- nil => fall through to fex.openers / default opener
+end)
+
+-- Plugins live under:
+--   ~/.config/fex/plugin/*.lua           (auto-run, alphabetically)
+--   ~/.config/fex/lua/*.lua              (libraries for require(), never auto-run)
+--   ~/.config/fex/pack/*/start/*/plugin/ (installed plugin packages)
+--   ~/.config/fex/after/plugin/*.lua     (always runs last for overrides)

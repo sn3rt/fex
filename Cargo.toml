@@ -1,0 +1,24 @@
+[package]
+name = "fex"
+version = "0.1.0"
+edition = "2024"
+description = "Fast async 2-pane terminal file manager with inline text, image, and video previews"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures = "0.3"
+image = "0.25"
+mlua = { version = "0.12", features = ["lua54", "vendored", "anyhow"] }
+ratatui = "0.30"
+ratatui-image = { version = "12", features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "time", "fs"] }
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
