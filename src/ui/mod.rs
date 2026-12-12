@@ -6,10 +6,14 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui_image::{Resize, StatefulImage};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, InputMode, PreviewState};
+use crate::app::{App, FuzzyState, InputMode, PreviewState};
 use crate::config::ThemeConfig;
-use crate::fs_entry::{FileEntry, FileKind, abbreviate_home, format_permissions, format_time};
+use crate::fs_entry::{
+    FileEntry, FileKind, abbreviate_home, format_permissions, format_size, format_time,
+};
 use crate::preview::PreviewContent;
+use crate::preview::media::format_duration;
+use crate::prompt::PromptState;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let root = Layout::default()
@@ -35,12 +39,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     render_file_list(frame, panes[0], app);
     render_preview(frame, panes[1], app);
-    render_status_bar(frame, root[2], app);
+
+    if let InputMode::Filter(ref prompt) = app.mode {
+        render_filter_bar(
+            frame,
+            root[2],
+            prompt,
+            app.entries.len(),
+            app.all_entries.len(),
+        );
+    } else {
+        render_status_bar(frame, root[2], app);
+    }
 
     match &app.mode {
-        InputMode::Normal => {}
-        InputMode::ConfirmDelete(targets) => render_confirm_delete(frame, targets),
-        InputMode::Prompt { kind, input } => render_prompt(frame, kind.title(), input),
+        InputMode::Normal | InputMode::Filter(_) => {}
+        InputMode::ConfirmDelete {
+            targets,
+            allow_trash,
+        } => render_confirm_delete(frame, targets, *allow_trash),
+        InputMode::Prompt { kind, prompt } => render_prompt(frame, kind.title(), prompt),
+        InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state),
         InputMode::Help => render_help_modal(frame),
     }
 }
@@ -48,6 +67,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let cwd_str = abbreviate_home(&app.cwd);
     let mut right_parts: Vec<Span> = Vec::new();
+
+    if let Some(ref query) = app.filter {
+        right_parts.push(Span::styled(
+            format!(" [filter: {query}]"),
+            Style::default()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if let Some(ref clip) = app.clipboard
         && !clip.is_empty()
@@ -103,7 +131,11 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App) {
-    let title = format!(" Files ({}) ", app.entries.len());
+    let title = if app.filter.is_some() {
+        format!(" Files ({}/{}) ", app.entries.len(), app.all_entries.len())
+    } else {
+        format!(" Files ({}) ", app.entries.len())
+    };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -113,7 +145,12 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let inner_width = area.width.saturating_sub(2) as usize;
 
     if app.entries.is_empty() {
-        let empty = Paragraph::new(" (empty directory)")
+        let msg = if app.filter.is_some() {
+            " (no matching files — press Esc to clear filter)"
+        } else {
+            " (empty directory)"
+        };
+        let empty = Paragraph::new(msg)
             .style(Style::default().fg(Color::DarkGray))
             .block(block);
         frame.render_widget(empty, area);
@@ -159,7 +196,6 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App) {
                 entry.name.clone()
             };
 
-            // Reserve space: 1 badge + 1 space + 2 glyph + 2 gap + size_label + 1 trailing space
             let reserved = 1 + 1 + glyph.width() + 2 + size_label.width() + 1;
             let name_budget = inner_width.saturating_sub(reserved).max(4);
             let fitted_name = truncate_right(&display_name, name_budget);
@@ -204,6 +240,10 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
                     selected_name, tp.syntax_name, tp.line_count, trunc
                 )
             }
+            PreviewContent::Archive(ar) => format!(
+                " {} — {} ({} entries) ",
+                selected_name, ar.format, ar.total_entries
+            ),
             PreviewContent::Image { meta, .. } => format!(
                 " {} — {}x{} {} ",
                 selected_name, meta.width, meta.height, meta.format
@@ -211,6 +251,13 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
             PreviewContent::Video { meta, .. } => {
                 format!(" {} — {} ", selected_name, meta.summary_badge())
             }
+            PreviewContent::Audio { meta, .. } => {
+                format!(" {} — {} ", selected_name, meta.summary_badge())
+            }
+            PreviewContent::Pdf { page_count, .. } => match page_count {
+                Some(n) => format!(" {selected_name} — PDF ({n} pages) "),
+                None => format!(" {selected_name} — PDF "),
+            },
             PreviewContent::Directory(entries) => {
                 format!(" {}/ ({} items) ", selected_name, entries.len())
             }
@@ -271,11 +318,50 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
                 let p = Paragraph::new(tp.text.clone()).scroll((app.preview_scroll, 0));
                 frame.render_widget(p, inner);
             }
+            PreviewContent::Archive(ar) => {
+                let mut lines: Vec<Line> = ar
+                    .entries
+                    .iter()
+                    .map(|item| {
+                        let style = if item.is_dir {
+                            Style::default()
+                                .fg(app.config.theme.dir)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        let size_part = item
+                            .size
+                            .map(|s| format!("  ({})", format_size(s)))
+                            .unwrap_or_default();
+                        Line::from(vec![
+                            Span::raw(" "),
+                            Span::styled(item.name.clone(), style),
+                            Span::styled(size_part, Style::default().fg(Color::DarkGray)),
+                        ])
+                    })
+                    .collect();
+                if ar.truncated {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            " ... {} more entries",
+                            ar.total_entries.saturating_sub(ar.entries.len())
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                let p = Paragraph::new(lines).scroll((app.preview_scroll, 0));
+                frame.render_widget(p, inner);
+            }
             PreviewContent::Image { protocol, .. } => {
                 let image_widget = StatefulImage::default().resize(Resize::Fit(None));
                 frame.render_stateful_widget(image_widget, inner, protocol);
             }
-            PreviewContent::Video { protocol, meta } => {
+            PreviewContent::Video {
+                protocol,
+                meta,
+                hint,
+            } => {
                 if let Some(proto) = protocol {
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
@@ -297,14 +383,143 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     let mut lines = vec![
                         Line::from(Span::styled(
-                            " Video Preview (thumbnail unavailable)",
-                            Style::default().fg(Color::Yellow),
+                            " Video Preview",
+                            Style::default()
+                                .fg(Color::LightMagenta)
+                                .add_modifier(Modifier::BOLD),
                         )),
                         Line::from(""),
                         Line::from(format!(" Summary : {}", meta.summary_badge())),
                     ];
                     if let Some(ref fmt) = meta.format_name {
                         lines.push(Line::from(format!(" Format  : {fmt}")));
+                    }
+                    if let Some(h) = hint {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!(" {h}"),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                }
+            }
+            PreviewContent::Audio {
+                protocol,
+                meta,
+                hint,
+            } => {
+                let mut tag_lines = Vec::new();
+                if let Some(ref title) = meta.title {
+                    tag_lines.push(Line::from(vec![
+                        Span::styled(" Title   : ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(title.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                    ]));
+                }
+                if let Some(ref artist) = meta.artist {
+                    tag_lines.push(Line::from(format!(" Artist  : {artist}")));
+                }
+                if let Some(ref album) = meta.album {
+                    tag_lines.push(Line::from(format!(" Album   : {album}")));
+                }
+                if let Some(ref date) = meta.date {
+                    tag_lines.push(Line::from(format!(" Year    : {date}")));
+                }
+                if let Some(dur) = meta.duration_secs {
+                    tag_lines.push(Line::from(format!(" Length  : {}", format_duration(dur))));
+                }
+                tag_lines.push(Line::from(format!(" Stream  : {}", meta.summary_badge())));
+                if let Some(ch) = meta.channels {
+                    let ch_label = match ch {
+                        1 => "Mono".to_string(),
+                        2 => "Stereo".to_string(),
+                        n => format!("{n} ch"),
+                    };
+                    tag_lines.push(Line::from(format!(" Channels: {ch_label}")));
+                }
+                if let Some(h) = hint {
+                    tag_lines.push(Line::from(""));
+                    tag_lines.push(Line::from(Span::styled(
+                        format!(" {h}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+
+                if let Some(proto) = protocol {
+                    let info_height = (tag_lines.len() as u16 + 1).min(inner.height / 2).max(3);
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(4), Constraint::Length(info_height)])
+                        .split(inner);
+
+                    let image_widget = StatefulImage::default().resize(Resize::Fit(None));
+                    frame.render_stateful_widget(image_widget, chunks[0], proto);
+                    frame.render_widget(
+                        Paragraph::new(tag_lines).wrap(Wrap { trim: false }),
+                        chunks[1],
+                    );
+                } else {
+                    let mut all = vec![
+                        Line::from(Span::styled(
+                            " Audio",
+                            Style::default()
+                                .fg(Color::LightCyan)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                    ];
+                    all.extend(tag_lines);
+                    frame.render_widget(Paragraph::new(all).wrap(Wrap { trim: false }), inner);
+                }
+            }
+            PreviewContent::Pdf {
+                protocol,
+                page_count,
+                text_fallback,
+                hint,
+            } => {
+                if let Some(proto) = protocol {
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(3), Constraint::Length(1)])
+                        .split(inner);
+
+                    let image_widget = StatefulImage::default().resize(Resize::Fit(None));
+                    frame.render_stateful_widget(image_widget, chunks[0], proto);
+
+                    let page_label = match page_count {
+                        Some(n) => format!(" Page 1 of {n}"),
+                        None => " Page 1".to_string(),
+                    };
+                    let info = Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            " PDF ",
+                            Style::default().fg(Color::Black).bg(Color::LightRed),
+                        ),
+                        Span::styled(page_label, Style::default().fg(Color::Gray)),
+                    ]));
+                    frame.render_widget(info, chunks[1]);
+                } else if let Some(text) = text_fallback {
+                    let p = Paragraph::new(text.as_str())
+                        .scroll((app.preview_scroll, 0))
+                        .wrap(Wrap { trim: false });
+                    frame.render_widget(p, inner);
+                } else {
+                    let mut lines = vec![Line::from(Span::styled(
+                        " PDF Document",
+                        Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
+                    ))];
+                    if let Some(n) = page_count {
+                        lines.push(Line::from(format!(" Pages: {n}")));
+                    }
+                    if let Some(h) = hint {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!(" {h}"),
+                            Style::default().fg(Color::DarkGray),
+                        )));
                     }
                     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
                 }
@@ -334,6 +549,36 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         },
     }
+}
+
+fn render_filter_bar(
+    frame: &mut Frame,
+    area: Rect,
+    prompt: &PromptState,
+    shown: usize,
+    total: usize,
+) {
+    let (before, after) = prompt.split_at_cursor();
+    let right = format!("{shown}/{total}  [Enter] Keep  [Esc] Clear ");
+    let left_width = 3 + before.width() + 1 + after.width();
+    let pad = (area.width as usize).saturating_sub(left_width + right.width());
+
+    let line = Line::from(vec![
+        Span::styled(
+            " / ",
+            Style::default()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before.to_string(), Style::default().fg(Color::White)),
+        Span::styled("▏", Style::default().fg(Color::Cyan)),
+        Span::styled(after.to_string(), Style::default().fg(Color::White)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right, Style::default().fg(Color::DarkGray)),
+    ]);
+
+    let bar = Paragraph::new(line).style(Style::default().bg(Color::Rgb(28, 30, 42)));
+    frame.render_widget(bar, area);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
@@ -374,7 +619,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         format!("[{} marked]  ", app.marked.len())
     };
 
-    let right_text = format!("{marked_part}{idx_part}  ? help  q quit ");
+    let right_text = format!("{marked_part}{idx_part}  / filter  ? help  q quit ");
     let pad = (area.width as usize).saturating_sub(left_span.content.width() + right_text.width());
 
     let line = Line::from(vec![
@@ -387,15 +632,26 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(bar, area);
 }
 
-fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf]) {
-    let area = centered_rect(58, 42, frame.area());
+fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allow_trash: bool) {
+    let area = centered_rect(62, 44, frame.area());
     frame.render_widget(Clear, area);
+
+    let heading = if allow_trash {
+        format!(" Move {} item(s) to Trash?", targets.len())
+    } else {
+        format!(" Permanently delete {} item(s)?", targets.len())
+    };
+    let heading_color = if allow_trash {
+        Color::Yellow
+    } else {
+        Color::LightRed
+    };
 
     let mut lines = vec![
         Line::from(Span::styled(
-            format!(" Permanently delete {} item(s)?", targets.len()),
+            heading,
             Style::default()
-                .fg(Color::LightRed)
+                .fg(heading_color)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -412,23 +668,49 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf]) {
         lines.push(Line::from(format!("   ... and {} more", targets.len() - 6)));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " [y/Enter] ",
-            Style::default()
-                .fg(Color::LightRed)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Delete   "),
-        Span::styled(" [n/Esc] ", Style::default().fg(Color::Cyan)),
-        Span::raw("Cancel"),
-    ]));
+
+    if allow_trash {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " [y/Enter] ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Trash   "),
+            Span::styled(
+                "[P] ",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Permanent   "),
+            Span::styled("[n/Esc] ", Style::default().fg(Color::Cyan)),
+            Span::raw("Cancel"),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " [y/Enter] ",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Delete   "),
+            Span::styled("[n/Esc] ", Style::default().fg(Color::Cyan)),
+            Span::raw("Cancel"),
+        ]));
+    }
 
     let block = Block::default()
-        .title(" Confirm Delete ")
+        .title(if allow_trash {
+            " Confirm Trash / Delete "
+        } else {
+            " Confirm Delete "
+        })
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::LightRed))
+        .border_style(Style::default().fg(heading_color))
         .style(Style::default().bg(Color::Rgb(22, 24, 30)));
 
     frame.render_widget(
@@ -439,20 +721,22 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf]) {
     );
 }
 
-fn render_prompt(frame: &mut Frame, title: &str, input: &str) {
-    let area = centered_rect(56, 22, frame.area());
+fn render_prompt(frame: &mut Frame, title: &str, prompt: &PromptState) {
+    let area = centered_rect(58, 22, frame.area());
     frame.render_widget(Clear, area);
 
+    let (before, after) = prompt.split_at_cursor();
     let lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::raw(" > "),
-            Span::styled(input.to_string(), Style::default().fg(Color::White)),
+            Span::styled(before.to_string(), Style::default().fg(Color::White)),
             Span::styled("▏", Style::default().fg(Color::Cyan)),
+            Span::styled(after.to_string(), Style::default().fg(Color::White)),
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            " [Enter] Confirm   [Esc] Cancel",
+            " [Enter] Confirm   [Esc] Cancel   [Ctrl-u/w] Clear",
             Style::default().fg(Color::DarkGray),
         )),
     ];
@@ -467,8 +751,107 @@ fn render_prompt(frame: &mut Frame, title: &str, input: &str) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
+    let area = centered_rect(76, 74, frame.area());
+    frame.render_widget(Clear, area);
+
+    let status_suffix = if state.scanning { " (scanning...)" } else { "" };
+    let title = format!(
+        " Fuzzy Find — {}/{} matches{status_suffix} ",
+        state.matches.len(),
+        state.candidates.len()
+    );
+    let outer_block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Rgb(20, 22, 28)));
+
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+
+    if inner.height < 3 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let (before, after) = state.prompt.split_at_cursor();
+    let query_line = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " > ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before.to_string(), Style::default().fg(Color::White)),
+        Span::styled("▏", Style::default().fg(Color::Cyan)),
+        Span::styled(after.to_string(), Style::default().fg(Color::White)),
+    ]));
+    frame.render_widget(query_line, chunks[0]);
+
+    let list_height = chunks[1].height as usize;
+    if state.matches.is_empty() {
+        let msg = if state.scanning {
+            " Scanning directory..."
+        } else {
+            " No matches"
+        };
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(Color::DarkGray)),
+            chunks[1],
+        );
+    } else {
+        let scroll_offset = state.selected.saturating_sub(list_height.saturating_sub(1));
+        let max_w = chunks[1].width.saturating_sub(4) as usize;
+        let items: Vec<ListItem> = state
+            .matches
+            .iter()
+            .enumerate()
+            .skip(scroll_offset)
+            .take(list_height)
+            .map(|(idx, m)| {
+                let is_sel = idx == state.selected;
+                let base_color = if m.is_dir {
+                    Color::LightBlue
+                } else {
+                    Color::White
+                };
+                let style = if is_sel {
+                    Style::default()
+                        .fg(base_color)
+                        .bg(Color::Rgb(42, 52, 68))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(base_color)
+                };
+                let marker = if is_sel { " ▸ " } else { "   " };
+                ListItem::new(Line::from(Span::styled(
+                    format!("{marker}{}", truncate_left(&m.display, max_w)),
+                    style,
+                )))
+            })
+            .collect();
+        frame.render_widget(List::new(items), chunks[1]);
+    }
+
+    let footer = Paragraph::new(Span::styled(
+        " [Enter] Jump   [Up/Down/Ctrl-j/k] Select   [Esc] Close",
+        Style::default().fg(Color::DarkGray),
+    ));
+    frame.render_widget(footer, chunks[2]);
+}
+
 fn render_help_modal(frame: &mut Frame) {
-    let area = centered_rect(68, 72, frame.area());
+    let area = centered_rect(72, 82, frame.area());
     frame.render_widget(Clear, area);
 
     let rows = [
@@ -478,15 +861,19 @@ fn render_help_modal(frame: &mut Frame) {
         ("g / G", "Jump to top / bottom"),
         ("Ctrl-d / Ctrl-u", "Scroll half-page down / up"),
         ("~", "Jump to home directory"),
-        ("J / K / PgDn / PgUp", "Scroll text preview"),
+        ("/  /  Esc", "Live filter directory / clear filter"),
+        ("Ctrl-f", "Recursive fuzzy file finder"),
+        ("J / K / PgDn / PgUp", "Scroll text / archive / PDF preview"),
         (".", "Toggle hidden files"),
         ("s", "Cycle sort mode (name, size, mtime, ext)"),
         ("Space / v", "Toggle mark / clear marks"),
         ("y / x / p", "Copy (yank) / cut / paste"),
-        ("r", "Rename selected item"),
+        ("Y", "Copy selected or marked path(s) to clipboard"),
+        ("r", "Rename (or bulk rename in $EDITOR when marked)"),
         ("a / A", "Create new file / directory"),
-        ("d / Delete", "Delete selected or marked items"),
+        ("d / Delete", "Trash or delete selected / marked items"),
         ("D", "Calculate full recursive dir sizes"),
+        ("$", "Drop into $SHELL subshell in current dir"),
         ("R / Ctrl-r", "Reload current directory"),
         ("? / q", "Toggle help / quit"),
     ];
@@ -535,6 +922,7 @@ fn entry_style(entry: &FileEntry, theme: &ThemeConfig) -> (&'static str, Style) 
         FileKind::Video => ("▶ ", Style::default().fg(theme.video)),
         FileKind::Audio => ("♪ ", Style::default().fg(theme.audio)),
         FileKind::Archive => ("# ", Style::default().fg(theme.archive)),
+        FileKind::Pdf => ("▤ ", Style::default().fg(Color::LightRed)),
         FileKind::Binary => ("· ", Style::default().fg(Color::Gray)),
         FileKind::Text => {
             if entry.is_executable() {
@@ -613,18 +1001,22 @@ fn truncate_left(s: &str, max_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview::archive::{ArchiveItem, ArchivePreview};
+    use crate::preview::media::AudioMeta;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
 
     #[test]
-    fn renders_two_pane_layout_and_modals_without_panic() {
+    fn renders_two_pane_layout_previews_and_modals_without_panic() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("hello.rs"), "fn main() {}\n").unwrap();
 
         let mut app = App::new(dir.path().to_path_buf(), crate::config::Config::default()).unwrap();
-        let backend = TestBackend::new(100, 30);
+        let backend = TestBackend::new(100, 32);
         let mut terminal = Terminal::new(backend).unwrap();
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -637,6 +1029,41 @@ mod tests {
             .collect();
         assert!(buf_str.contains("hello.rs"));
         assert!(buf_str.contains("Files (1)"));
+
+        // Archive preview rendering
+        app.preview = PreviewState::Ready(Box::new(PreviewContent::Archive(ArchivePreview {
+            format: "ZIP".to_string(),
+            total_entries: 1,
+            entries: vec![ArchiveItem {
+                name: "inside.txt".to_string(),
+                size: Some(42),
+                is_dir: false,
+            }],
+            truncated: false,
+        })));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        // Audio preview rendering
+        app.preview = PreviewState::Ready(Box::new(PreviewContent::Audio {
+            protocol: None,
+            meta: AudioMeta {
+                title: Some("Track 1".to_string()),
+                artist: Some("Artist".to_string()),
+                ..Default::default()
+            },
+            hint: None,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        // Filter bar + Fuzzy modal + Help modal
+        app.mode = InputMode::Filter(PromptState::new("hel"));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        app.mode = InputMode::FuzzyFind(Box::new(FuzzyState::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+        )));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
         app.mode = InputMode::Help;
         terminal.draw(|f| draw(f, &mut app)).unwrap();

@@ -20,13 +20,28 @@ pub enum Action {
     YankCopy,
     YankCut,
     Paste,
+    CopyPath,
+    Subshell,
     StartDelete,
-    ConfirmDelete,
+    ConfirmTrash,
+    ConfirmPermanentDelete,
     StartRename,
     StartNewFile,
     StartNewDir,
+    StartFilter,
+    ClearFilter,
+    StartFuzzyFind,
+    FuzzyMove(isize),
+    FuzzySubmit,
     PromptChar(char),
     PromptBackspace,
+    PromptDelete,
+    PromptLeft,
+    PromptRight,
+    PromptHome,
+    PromptEnd,
+    PromptClearToStart,
+    PromptDeleteWord,
     PromptSubmit,
     CancelModal,
     ScrollPreview(i32),
@@ -47,24 +62,82 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
 
     match mode {
         InputMode::Normal => map_normal_key(key),
-        InputMode::ConfirmDelete(_) => match key.code {
-            KeyCode::Char('y' | 'Y') | KeyCode::Enter => Action::ConfirmDelete,
+        InputMode::ConfirmDelete { allow_trash, .. } => match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                if *allow_trash {
+                    Action::ConfirmTrash
+                } else {
+                    Action::ConfirmPermanentDelete
+                }
+            }
+            KeyCode::Char('P') => Action::ConfirmPermanentDelete,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Action::CancelModal,
             _ => Action::None,
         },
-        InputMode::Prompt { .. } => match key.code {
-            KeyCode::Enter => Action::PromptSubmit,
-            KeyCode::Esc => Action::CancelModal,
-            KeyCode::Backspace => Action::PromptBackspace,
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Action::PromptChar(c)
-            }
-            _ => Action::None,
-        },
+        InputMode::Prompt { .. } | InputMode::Filter(_) => map_prompt_key(key),
+        InputMode::FuzzyFind(_) => map_fuzzy_key(key),
         InputMode::Help => match key.code {
             KeyCode::Esc | KeyCode::Char('?' | 'q') => Action::CancelModal,
             _ => Action::None,
         },
+    }
+}
+
+fn map_prompt_key(key: KeyEvent) -> Action {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('a') => Action::PromptHome,
+            KeyCode::Char('e') => Action::PromptEnd,
+            KeyCode::Char('u') => Action::PromptClearToStart,
+            KeyCode::Char('w') => Action::PromptDeleteWord,
+            KeyCode::Char('b') => Action::PromptLeft,
+            KeyCode::Char('f') => Action::PromptRight,
+            _ => Action::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Enter => Action::PromptSubmit,
+        KeyCode::Esc => Action::CancelModal,
+        KeyCode::Backspace => Action::PromptBackspace,
+        KeyCode::Delete => Action::PromptDelete,
+        KeyCode::Left => Action::PromptLeft,
+        KeyCode::Right => Action::PromptRight,
+        KeyCode::Home => Action::PromptHome,
+        KeyCode::End => Action::PromptEnd,
+        KeyCode::Char(c) => Action::PromptChar(c),
+        _ => Action::None,
+    }
+}
+
+fn map_fuzzy_key(key: KeyEvent) -> Action {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('j' | 'n') => Action::FuzzyMove(1),
+            KeyCode::Char('k' | 'p') => Action::FuzzyMove(-1),
+            KeyCode::Char('a') => Action::PromptHome,
+            KeyCode::Char('e') => Action::PromptEnd,
+            KeyCode::Char('u') => Action::PromptClearToStart,
+            KeyCode::Char('w') => Action::PromptDeleteWord,
+            _ => Action::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Enter => Action::FuzzySubmit,
+        KeyCode::Esc => Action::CancelModal,
+        KeyCode::Down | KeyCode::Tab => Action::FuzzyMove(1),
+        KeyCode::Up | KeyCode::BackTab => Action::FuzzyMove(-1),
+        KeyCode::PageDown => Action::FuzzyMove(10),
+        KeyCode::PageUp => Action::FuzzyMove(-10),
+        KeyCode::Backspace => Action::PromptBackspace,
+        KeyCode::Delete => Action::PromptDelete,
+        KeyCode::Left => Action::PromptLeft,
+        KeyCode::Right => Action::PromptRight,
+        KeyCode::Home => Action::PromptHome,
+        KeyCode::End => Action::PromptEnd,
+        KeyCode::Char(c) => Action::PromptChar(c),
+        _ => Action::None,
     }
 }
 
@@ -74,12 +147,14 @@ fn map_normal_key(key: KeyEvent) -> Action {
             KeyCode::Char('d') => Action::Move(15),
             KeyCode::Char('u') => Action::Move(-15),
             KeyCode::Char('r') => Action::Refresh,
+            KeyCode::Char('f') => Action::StartFuzzyFind,
             _ => Action::None,
         };
     }
 
     match key.code {
         KeyCode::Char('q') => Action::Quit,
+        KeyCode::Esc => Action::ClearFilter,
         KeyCode::Char('j') | KeyCode::Down => Action::Move(1),
         KeyCode::Char('k') | KeyCode::Up => Action::Move(-1),
         KeyCode::Char('g') | KeyCode::Home => Action::JumpTop,
@@ -93,8 +168,11 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char(' ') => Action::ToggleMark,
         KeyCode::Char('v') => Action::ClearMarks,
         KeyCode::Char('y') => Action::YankCopy,
+        KeyCode::Char('Y') => Action::CopyPath,
         KeyCode::Char('x') => Action::YankCut,
         KeyCode::Char('p') => Action::Paste,
+        KeyCode::Char('$') => Action::Subshell,
+        KeyCode::Char('/') => Action::StartFilter,
         KeyCode::Char('d') | KeyCode::Delete => Action::StartDelete,
         KeyCode::Char('D') => Action::CalcDirSizes,
         KeyCode::Char('r') => Action::StartRename,
@@ -121,5 +199,37 @@ mod tests {
         assert_eq!(map_key_event(right, &InputMode::Normal), Action::EnterDir);
         assert_eq!(map_key_event(l_key, &InputMode::Normal), Action::EnterDir);
         assert_eq!(map_key_event(enter, &InputMode::Normal), Action::Open);
+    }
+
+    #[test]
+    fn maps_search_clipboard_and_subshell_keys() {
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                &InputMode::Normal
+            ),
+            Action::StartFilter
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                &InputMode::Normal
+            ),
+            Action::StartFuzzyFind
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+                &InputMode::Normal
+            ),
+            Action::CopyPath
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('$'), KeyModifiers::SHIFT),
+                &InputMode::Normal
+            ),
+            Action::Subshell
+        );
     }
 }

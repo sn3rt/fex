@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod media;
 pub mod text;
 
@@ -9,12 +10,15 @@ use ratatui_image::protocol::StatefulProtocol;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::PreviewConfig;
+use crate::config::{PreviewConfig, executable_on_path};
 use crate::fs_entry::{
     FileEntry, FileKind, SortMode, format_permissions, format_size, format_time, read_dir_entries,
 };
+use crate::preview::archive::{ArchivePreview, load_archive_preview};
 use crate::preview::media::{
-    ImageMeta, VideoMeta, extract_video_thumbnail, load_image, probe_video_metadata,
+    AudioMeta, ImageMeta, VideoMeta, extract_audio_cover, extract_pdf_text,
+    extract_video_thumbnail, load_image, probe_audio_metadata, probe_pdf_pages,
+    probe_video_metadata, render_pdf_page_image,
 };
 use crate::preview::text::{TextPreview, TextPreviewOutcome, load_text_preview};
 
@@ -58,6 +62,7 @@ impl FileMetaSummary {
 pub enum PreviewContent {
     Directory(Vec<FileEntry>),
     Text(TextPreview),
+    Archive(ArchivePreview),
     Image {
         protocol: StatefulProtocol,
         meta: ImageMeta,
@@ -65,6 +70,18 @@ pub enum PreviewContent {
     Video {
         protocol: Option<StatefulProtocol>,
         meta: VideoMeta,
+        hint: Option<String>,
+    },
+    Audio {
+        protocol: Option<StatefulProtocol>,
+        meta: AudioMeta,
+        hint: Option<String>,
+    },
+    Pdf {
+        protocol: Option<StatefulProtocol>,
+        page_count: Option<u32>,
+        text_fallback: Option<String>,
+        hint: Option<String>,
     },
     Metadata(FileMetaSummary),
     Error(String),
@@ -89,7 +106,6 @@ pub fn spawn_preview_worker(
         let mut active_task: Option<JoinHandle<()>> = None;
 
         while let Some(req) = req_rx.recv().await {
-            // Drain any queued older requests so we only process the latest cursor target.
             let mut latest = req;
             while let Ok(newer) = req_rx.try_recv() {
                 latest = newer;
@@ -104,8 +120,10 @@ pub fn spawn_preview_worker(
             let res_tx_clone = res_tx.clone();
 
             active_task = Some(tokio::spawn(async move {
-                if matches!(latest.kind, FileKind::Image | FileKind::Video)
-                    && cfg_clone.debounce_ms > 0
+                if matches!(
+                    latest.kind,
+                    FileKind::Image | FileKind::Video | FileKind::Audio | FileKind::Pdf
+                ) && cfg_clone.debounce_ms > 0
                 {
                     tokio::time::sleep(Duration::from_millis(cfg_clone.debounce_ms)).await;
                 }
@@ -159,6 +177,13 @@ async fn generate_preview(
                 Err(e) => PreviewContent::Error(format!("preview task failed: {e}")),
             }
         }
+        FileKind::Archive => {
+            let path_for_meta = path.clone();
+            match tokio::task::spawn_blocking(move || load_archive_preview(&path)).await {
+                Ok(Ok(archive)) => PreviewContent::Archive(archive),
+                _ => metadata_fallback(path_for_meta).await,
+            }
+        }
         FileKind::Image => {
             match tokio::task::spawn_blocking(move || {
                 let (img, meta) = load_image(&path)?;
@@ -173,20 +198,116 @@ async fn generate_preview(
             }
         }
         FileKind::Video => {
-            let meta = probe_video_metadata(&path).await.unwrap_or_default();
-            let protocol = match extract_video_thumbnail(&path, meta.duration_secs).await {
-                Ok(thumb_path) => tokio::task::spawn_blocking(move || {
-                    let (img, _) = load_image(&thumb_path)?;
-                    Ok::<_, anyhow::Error>(picker.new_resize_protocol(img))
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok()),
-                Err(_) => None,
+            let has_ffmpeg = executable_on_path("ffmpeg");
+            let has_ffprobe = executable_on_path("ffprobe");
+            let meta = if has_ffprobe {
+                probe_video_metadata(&path).await.unwrap_or_default()
+            } else {
+                VideoMeta::default()
             };
-            PreviewContent::Video { protocol, meta }
+            let protocol = if has_ffmpeg {
+                match extract_video_thumbnail(&path, meta.duration_secs).await {
+                    Ok(thumb_path) => tokio::task::spawn_blocking(move || {
+                        let (img, _) = load_image(&thumb_path)?;
+                        Ok::<_, anyhow::Error>(picker.new_resize_protocol(img))
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok()),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let hint = if !has_ffmpeg {
+                Some("Install ffmpeg for inline video thumbnails and metadata".to_string())
+            } else {
+                None
+            };
+            PreviewContent::Video {
+                protocol,
+                meta,
+                hint,
+            }
         }
-        FileKind::Audio | FileKind::Archive | FileKind::Binary => metadata_fallback(path).await,
+        FileKind::Audio => {
+            let has_ffprobe = executable_on_path("ffprobe");
+            let has_ffmpeg = executable_on_path("ffmpeg");
+            let meta = if has_ffprobe {
+                probe_audio_metadata(&path).await.unwrap_or_default()
+            } else {
+                AudioMeta::default()
+            };
+            let protocol = if has_ffmpeg && meta.has_cover_art {
+                match extract_audio_cover(&path).await {
+                    Ok(cover_path) => tokio::task::spawn_blocking(move || {
+                        let (img, _) = load_image(&cover_path)?;
+                        Ok::<_, anyhow::Error>(picker.new_resize_protocol(img))
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok()),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let hint = if !has_ffprobe {
+                Some("Install ffmpeg for audio tags and cover-art previews".to_string())
+            } else {
+                None
+            };
+            PreviewContent::Audio {
+                protocol,
+                meta,
+                hint,
+            }
+        }
+        FileKind::Pdf => {
+            let page_count = if executable_on_path("pdfinfo") {
+                probe_pdf_pages(&path).await
+            } else {
+                None
+            };
+
+            let protocol = if executable_on_path("pdftoppm") {
+                match render_pdf_page_image(&path).await {
+                    Ok(png_path) => tokio::task::spawn_blocking(move || {
+                        let (img, _) = load_image(&png_path)?;
+                        Ok::<_, anyhow::Error>(picker.new_resize_protocol(img))
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok()),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            let text_fallback = if protocol.is_none() && executable_on_path("pdftotext") {
+                extract_pdf_text(&path)
+                    .await
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+
+            let hint = if protocol.is_none() && text_fallback.is_none() {
+                Some("Install poppler-utils (pdftoppm) for inline PDF previews".to_string())
+            } else {
+                None
+            };
+
+            PreviewContent::Pdf {
+                protocol,
+                page_count,
+                text_fallback,
+                hint,
+            }
+        }
+        FileKind::Binary => metadata_fallback(path).await,
     }
 }
 

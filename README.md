@@ -1,0 +1,144 @@
+# fex
+
+A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`) with inline media previews and a registration-style Lua 5.4 configuration & plugin API.
+
+## Features
+
+- **2-pane async TUI** (`current directory | live preview`) with vim-style navigation, per-directory cursor memory, and debounced auto-refresh watching (`notify`).
+- **Live search**: in-directory fuzzy filter (`/`) and async `.gitignore`-aware recursive fuzzy finder (`Ctrl-f`).
+- **Inline previews** (non-blocking, cancelled immediately on cursor movement):
+  - **Text & code**: syntax-highlighted (`syntect`) with binary detection and scrolling (`J`/`K`).
+  - **Images**: Kitty Graphics, Sixel, iTerm2, and automatic Unicode half-block fallback (`ratatui-image`).
+  - **Videos**: cached `ffmpeg` keyframe thumbnails + `ffprobe` resolution/duration/codec/fps metadata.
+  - **Audio**: `ffprobe` tags (title, artist, album, bitrate, sample rate) + cached embedded cover art.
+  - **PDFs**: cached page-1 image preview via `pdftoppm` (or `pdftotext` fallback).
+  - **Archives**: pure-Rust listing for `.zip`, `.tar`, and `.tar.gz`/`.tgz` (plus `tar -tf` fallback for `.xz`/`.zst`/`.bz2`).
+- **Async recursive directory sizes**: capped background calculation (same-filesystem, hardlink-deduplicated, cached per `(path, mtime)`), plus `D` for a full uncapped scan.
+- **Safe file operations**: FreeDesktop Trash by default (with permanent delete option), recursive copy/move with non-clobbering conflict names, single-item & `$EDITOR` bulk rename, copy path (`Y`), subshell (`$`), and `--cwd-file` shell `cd`-on-exit support.
+- **Lua 5.4 configuration & plugins**: vendored Lua 5.4 with registration-style `init.lua` and Neovim-style `runtimepath` (`plugin/`, `lua/`, `pack/*/start/*`, `after/`).
+
+## Installation
+
+`fex` builds with **only a Rust toolchain** — no Nix and no external C dev libraries (`pkg-config`, `libchafa-dev`, etc.) are required.
+
+```bash
+git clone <repo-url> fex
+cd fex
+cargo install --path .
+# or build locally:
+cargo build --release
+```
+
+### Optional Runtime Tools
+
+Everything works out of the box with zero external tools (TUI, text highlighting, images, ZIP/TAR archives, dir sizes, fuzzy search, Trash, Lua config). Installing these optional packages enables extra media previews:
+
+- **`ffmpeg`** (`ffmpeg` + `ffprobe`): video keyframe thumbnails, video metadata, audio tags & cover art.
+- **`poppler-utils`** (`pdftoppm` + `pdfinfo` + `pdftotext`): inline PDF page-1 previews.
+
+```bash
+# Debian / Ubuntu
+sudo apt install ffmpeg poppler-utils
+
+# Arch Linux
+sudo pacman -S ffmpeg poppler
+
+# macOS (Homebrew)
+brew install ffmpeg poppler
+```
+
+### Optional: Nix Flake & `direnv` (Development)
+
+If you use Nix, the repository includes a `flake.nix` and `.envrc` for a one-step dev shell:
+
+```bash
+direnv allow     # or: nix develop
+nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
+```
+
+## Keybindings
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` / `Up` / `Down` | Move cursor |
+| `h` / `l` / `Left` / `Right` | Parent directory / enter directory (directories only) |
+| `Enter` | Enter directory or open file (`$VISUAL`/`$EDITOR`/`nvim`/`vim`/`vi` for text, `xdg-open`/`open` for media) |
+| `g` / `G` | Jump to top / bottom |
+| `Ctrl-d` / `Ctrl-u` | Half-page down / up |
+| `~` | Jump to `$HOME` |
+| `/` / `Esc` | Live filter current directory / clear filter |
+| `Ctrl-f` | Recursive fuzzy file finder |
+| `J` / `K` / `PgDn` / `PgUp` | Scroll text / archive / PDF preview |
+| `.` | Toggle hidden files |
+| `s` | Cycle sort mode (`name`, `size`, `mtime`, `ext`) |
+| `Space` / `v` | Toggle mark / clear marks |
+| `y` / `x` / `p` | Copy (yank) / cut / paste |
+| `Y` | Copy selected or marked path(s) to system clipboard (or OSC 52) |
+| `r` | Rename selected item (or bulk rename in `$EDITOR` when 2+ items are marked) |
+| `a` / `A` | Create new file / directory |
+| `d` / `Delete` | Move to Trash (or press `P` in modal for permanent delete) |
+| `D` | Calculate full uncapped recursive directory sizes |
+| `$` | Drop into `$SHELL` subshell in current directory (`FEX_LEVEL=1`) |
+| `R` / `Ctrl-r` | Reload directory |
+| `?` / `q` | Toggle help / quit |
+
+## Lua Configuration & Plugins
+
+Create `~/.config/fex/init.lua` (see [examples/init.lua](examples/init.lua) for a full template):
+
+```lua
+local fex = require("fex")
+
+-- Settings (omitted keys keep defaults / env / CLI flags)
+fex.show_hidden = false
+fex.sort = "name"
+fex.dir_size = "auto"      -- "auto" | "on_demand" | "off"
+fex.trash = true
+fex.pane_ratio = 45
+
+fex.preview = {
+  max_lines = 300,
+  syntax_theme = "base16-ocean.dark",
+}
+
+fex.theme = {
+  dir = "#89b4fa",
+  border = "#505f73",
+}
+
+-- Keyed bindings & openers (idempotent: reassigning replaces)
+fex.keys["f4"] = "toggle_hidden"
+fex.keys["alt-p"] = function() fex.cd("~/Projects") end
+
+if fex.has_executable("mpv") then
+  fex.openers["video"] = { command = "mpv", args = { "--keep-open=yes" }, terminal = false }
+end
+
+-- Repeatable events: on.cd, on.select (side-effect), on.open, on.key (nil = carry on)
+fex.on.open(function(entry)
+  if entry.ext == "log" and fex.has_executable("less") then
+    return { command = "less", args = { "+G" }, terminal = true }
+  end
+end)
+```
+
+Plugins follow the Neovim `runtimepath` layout under `~/.config/fex/` (and `/etc/xdg/fex/`):
+- `plugin/**/*.lua` — auto-sourced alphabetically at startup (text source only; bytecode rejected).
+- `lua/**/*.lua` — libraries for `require(...)`, never auto-run.
+- `pack/<group>/start/<plugin>/` — installed plugin packages.
+- `after/plugin/**/*.lua` — always sourced last for overrides.
+
+Escape hatches: `fex --config <PATH>`, `fex --noplugin`, `fex --clean`.
+
+## Shell `cd`-on-exit Wrapper (bash/zsh)
+
+```bash
+function fx() {
+    local tmp="$(mktemp -t "fex-cwd.XXXXXX")"
+    fex --cwd-file="$tmp" "$@"
+    if cwd="$(cat -- "$tmp")" && [ -n "$cwd" ] && [ "$cwd" != "$PWD" ]; then
+        builtin cd -- "$cwd"
+    fi
+    rm -f -- "$tmp"
+}
+```

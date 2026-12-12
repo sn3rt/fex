@@ -16,6 +16,7 @@ pub enum FileKind {
     Video,
     Audio,
     Archive,
+    Pdf,
     Text,
     Binary,
 }
@@ -44,9 +45,10 @@ impl FileKind {
                 "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "deb" | "rpm"
                 | "iso",
             ) => Self::Archive,
+            Some("pdf") => Self::Pdf,
             Some(
-                "exe" | "dll" | "so" | "dylib" | "o" | "a" | "bin" | "wasm" | "pdf" | "pyc"
-                | "class" | "sqlite" | "db" | "ttf" | "otf" | "woff" | "woff2",
+                "exe" | "dll" | "so" | "dylib" | "o" | "a" | "bin" | "wasm" | "pyc" | "class"
+                | "sqlite" | "db" | "ttf" | "otf" | "woff" | "woff2",
             ) => Self::Binary,
             _ => Self::Text,
         }
@@ -59,6 +61,7 @@ impl FileKind {
             Self::Video => "Video",
             Self::Audio => "Audio",
             Self::Archive => "Archive",
+            Self::Pdf => "PDF",
             Self::Text => "Text",
             Self::Binary => "Binary",
         }

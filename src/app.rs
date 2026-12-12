@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -11,6 +13,10 @@ use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
 use crate::fs_entry::{FileEntry, SortMode, read_dir_entries, sort_entries};
 use crate::ops::Clipboard;
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
+use crate::prompt::PromptState;
+use crate::search::{FuzzyBatch, FuzzyCandidate, FuzzyMatch, filter_entries, score_candidates};
+
+const MAX_FUZZY_RESULTS: usize = 200;
 
 #[derive(Debug, Clone)]
 pub enum PromptKind {
@@ -29,11 +35,66 @@ impl PromptKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+pub struct FuzzyState {
+    pub generation: u64,
+    pub prompt: PromptState,
+    pub candidates: Vec<FuzzyCandidate>,
+    pub matches: Vec<FuzzyMatch>,
+    pub selected: usize,
+    pub scanning: bool,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl FuzzyState {
+    pub fn new(generation: u64, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            generation,
+            prompt: PromptState::empty(),
+            candidates: Vec::new(),
+            matches: Vec::new(),
+            selected: 0,
+            scanning: true,
+            cancel,
+        }
+    }
+
+    pub fn recompute_matches(&mut self) {
+        self.matches = score_candidates(&self.candidates, self.prompt.as_str(), MAX_FUZZY_RESULTS);
+        if self.matches.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.matches.len() - 1);
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.matches.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max_idx = (self.matches.len() - 1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, max_idx) as usize;
+    }
+
+    pub fn selected_match(&self) -> Option<&FuzzyMatch> {
+        self.matches.get(self.selected)
+    }
+}
+
+#[derive(Debug)]
 pub enum InputMode {
     Normal,
-    ConfirmDelete(Vec<PathBuf>),
-    Prompt { kind: PromptKind, input: String },
+    ConfirmDelete {
+        targets: Vec<PathBuf>,
+        allow_trash: bool,
+    },
+    Prompt {
+        kind: PromptKind,
+        prompt: PromptState,
+    },
+    Filter(PromptState),
+    FuzzyFind(Box<FuzzyState>),
     Help,
 }
 
@@ -62,11 +123,14 @@ pub enum TaskResult {
 pub struct App {
     pub config: Config,
     pub cwd: PathBuf,
+    pub all_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
+    pub filter: Option<String>,
     pub list_state: ListState,
     pub dir_history: HashMap<PathBuf, PathBuf>,
     pub dir_size_cache: HashMap<PathBuf, (Option<SystemTime>, DirSizeValue)>,
     pub dir_size_generation: u64,
+    pub fuzzy_generation: u64,
     pub marked: HashSet<PathBuf>,
     pub clipboard: Option<Clipboard>,
     pub show_hidden: bool,
@@ -88,11 +152,14 @@ impl App {
         let mut app = Self {
             config,
             cwd,
+            all_entries: Vec::new(),
             entries: Vec::new(),
+            filter: None,
             list_state: ListState::default(),
             dir_history: HashMap::new(),
             dir_size_cache: HashMap::new(),
             dir_size_generation: 0,
+            fuzzy_generation: 0,
             marked: HashSet::new(),
             clipboard: None,
             show_hidden,
@@ -142,11 +209,11 @@ impl App {
             .or_else(|| self.dir_history.get(&self.cwd).cloned());
 
         let prev_index = self.list_state.selected().unwrap_or(0);
-        self.entries = read_dir_entries(&self.cwd, self.show_hidden, self.sort_mode)?;
+        self.all_entries = read_dir_entries(&self.cwd, self.show_hidden, self.sort_mode)?;
 
         // Hydrate cached directory sizes immediately so revisiting folders is instant.
         let mut hydrated_any = false;
-        for entry in &mut self.entries {
+        for entry in &mut self.all_entries {
             if entry.is_dir
                 && let Some((cached_mtime, val)) = self.dir_size_cache.get(&entry.path)
                 && *cached_mtime == entry.modified
@@ -157,24 +224,59 @@ impl App {
             }
         }
         if hydrated_any && self.sort_mode == SortMode::Size {
-            sort_entries(&mut self.entries, self.sort_mode);
+            sort_entries(&mut self.all_entries, self.sort_mode);
         }
 
-        if self.entries.is_empty() {
-            self.list_state.select(None);
-        } else if let Some(ref target) = prev_selected_path
-            && let Some(pos) = self.entries.iter().position(|e| &e.path == target)
-        {
-            self.list_state.select(Some(pos));
-        } else {
-            let clamped = prev_index.min(self.entries.len().saturating_sub(1));
-            self.list_state.select(Some(clamped));
-        }
+        self.rebuild_visible_entries(prev_selected_path.as_deref(), prev_index);
 
         // Drop stale marks for files that no longer exist on disk.
         self.marked
             .retain(|p| p.exists() || fs::symlink_metadata(p).is_ok());
         Ok(())
+    }
+
+    fn rebuild_visible_entries(
+        &mut self,
+        preferred_selection: Option<&Path>,
+        fallback_index: usize,
+    ) {
+        self.entries = match self.filter.as_deref() {
+            Some(query) if !query.trim().is_empty() => {
+                let indices = filter_entries(&self.all_entries, query);
+                indices
+                    .into_iter()
+                    .map(|i| self.all_entries[i].clone())
+                    .collect()
+            }
+            _ => self.all_entries.clone(),
+        };
+
+        if self.entries.is_empty() {
+            self.list_state.select(None);
+        } else if let Some(target) = preferred_selection
+            && let Some(pos) = self.entries.iter().position(|e| e.path == target)
+        {
+            self.list_state.select(Some(pos));
+        } else {
+            let clamped = fallback_index.min(self.entries.len().saturating_sub(1));
+            self.list_state.select(Some(clamped));
+        }
+    }
+
+    pub fn set_filter_query(&mut self, query: Option<String>) {
+        let prev_selected = self.selected_entry().map(|e| e.path.clone());
+        let normalized = query.filter(|q| !q.is_empty());
+        self.filter = normalized;
+        self.rebuild_visible_entries(prev_selected.as_deref(), 0);
+    }
+
+    pub fn clear_filter(&mut self) -> bool {
+        if self.filter.is_some() {
+            self.set_filter_query(None);
+            true
+        } else {
+            false
+        }
     }
 
     fn record_history(&mut self) {
@@ -226,8 +328,10 @@ impl App {
         self.record_history();
         let resolved = fs::canonicalize(&new_dir).unwrap_or(new_dir);
         let prev_cwd = std::mem::replace(&mut self.cwd, resolved);
+        let prev_filter = self.filter.take();
         if let Err(err) = self.reload_dir(select_target) {
             self.cwd = prev_cwd;
+            self.filter = prev_filter;
             return Err(err);
         }
         Ok(())
@@ -352,10 +456,16 @@ impl App {
     }
 
     pub fn scroll_preview(&mut self, delta: i32) {
-        if let PreviewState::Ready(content) = &self.preview
-            && let PreviewContent::Text(tp) = content.as_ref()
-        {
-            let max_scroll = tp.line_count.saturating_sub(1) as i32;
+        if let PreviewState::Ready(content) = &self.preview {
+            let max_scroll = match content.as_ref() {
+                PreviewContent::Text(tp) => tp.line_count.saturating_sub(1) as i32,
+                PreviewContent::Archive(ar) => ar.entries.len().saturating_sub(1) as i32,
+                PreviewContent::Pdf {
+                    text_fallback: Some(txt),
+                    ..
+                } => txt.lines().count().saturating_sub(1) as i32,
+                _ => return,
+            };
             let next = (self.preview_scroll as i32 + delta).clamp(0, max_scroll);
             self.preview_scroll = next as u16;
         }
@@ -371,7 +481,7 @@ impl App {
         self.dir_size_generation = self.dir_size_generation.wrapping_add(1);
 
         if force_uncapped {
-            for entry in &mut self.entries {
+            for entry in &mut self.all_entries {
                 if entry.is_dir {
                     self.dir_size_cache.remove(&entry.path);
                 }
@@ -381,7 +491,7 @@ impl App {
         let dirs = if !force_uncapped && self.config.dir_size != DirSizeMode::Auto {
             Vec::new()
         } else {
-            self.entries
+            self.all_entries
                 .iter()
                 .filter(|e| e.is_dir && (force_uncapped || e.dir_size.is_none()))
                 .map(|e| e.path.clone())
@@ -400,7 +510,7 @@ impl App {
             return;
         }
         let mut updated = false;
-        for entry in &mut self.entries {
+        for entry in &mut self.all_entries {
             if entry.path == update.path && entry.is_dir {
                 entry.dir_size = Some(update.value);
                 entry.size = update.value.bytes;
@@ -411,14 +521,31 @@ impl App {
             }
         }
 
-        if updated && self.sort_mode == SortMode::Size {
-            let selected_path = self.selected_entry().map(|e| e.path.clone());
-            sort_entries(&mut self.entries, self.sort_mode);
-            if let Some(ref target) = selected_path
-                && let Some(pos) = self.entries.iter().position(|e| &e.path == target)
-            {
-                self.list_state.select(Some(pos));
+        if updated {
+            if self.sort_mode == SortMode::Size {
+                sort_entries(&mut self.all_entries, self.sort_mode);
             }
+            let selected_path = self.selected_entry().map(|e| e.path.clone());
+            let fallback_idx = self.list_state.selected().unwrap_or(0);
+            self.rebuild_visible_entries(selected_path.as_deref(), fallback_idx);
+        }
+    }
+
+    pub fn apply_fuzzy_batch(&mut self, batch: FuzzyBatch) {
+        if let InputMode::FuzzyFind(ref mut state) = self.mode
+            && state.generation == batch.generation
+        {
+            state.candidates.extend(batch.items);
+            if batch.done {
+                state.scanning = false;
+            }
+            state.recompute_matches();
+        }
+    }
+
+    pub fn close_fuzzy(&mut self) {
+        if let InputMode::FuzzyFind(state) = std::mem::replace(&mut self.mode, InputMode::Normal) {
+            state.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -466,13 +593,11 @@ mod tests {
         let mut app = App::new(root.path().to_path_buf(), Config::default()).unwrap();
         assert_eq!(app.selected_entry().unwrap().name, "alpha");
 
-        // Enter alpha, then go back to parent: alpha should stay selected.
         app.change_dir(sub.clone(), None).unwrap();
         assert_eq!(app.selected_entry().unwrap().name, "inside.txt");
         assert!(app.go_parent().unwrap());
         assert_eq!(app.selected_entry().unwrap().name, "alpha");
 
-        // Move to beta.txt, request preview, and ensure stale generation is ignored.
         assert!(app.move_cursor(1));
         assert_eq!(app.selected_entry().unwrap().name, "beta.txt");
         let req = app.make_preview_request().unwrap();
@@ -527,14 +652,30 @@ mod tests {
             },
         });
 
-        // Under SortMode::Size, b_big now sorts first while cursor stays on a_small.
         assert_eq!(app.entries[0].name, "b_big");
         assert_eq!(app.entries[0].display_size(), "48.8 KiB");
         assert_eq!(app.selected_entry().unwrap().name, "a_small");
 
-        // Reloading rehydrates sizes from cache immediately (no new scan needed).
         app.reload_dir(None).unwrap();
         let next_req = app.make_dir_size_request(false);
         assert!(next_req.dirs.is_empty());
+    }
+
+    #[test]
+    fn live_filter_narrows_and_clears_entries() {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("alpha.rs"), "").unwrap();
+        fs::write(root.path().join("beta.md"), "").unwrap();
+        fs::write(root.path().join("gamma.rs"), "").unwrap();
+
+        let mut app = App::new(root.path().to_path_buf(), Config::default()).unwrap();
+        assert_eq!(app.entries.len(), 3);
+
+        app.set_filter_query(Some(".rs".to_string()));
+        assert_eq!(app.entries.len(), 2);
+        assert!(app.entries.iter().all(|e| e.name.ends_with(".rs")));
+
+        assert!(app.clear_filter());
+        assert_eq!(app.entries.len(), 3);
     }
 }

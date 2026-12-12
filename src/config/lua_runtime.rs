@@ -322,6 +322,9 @@ impl LuaRuntime {
                     .push(format!("unknown fex.dir_size value '{raw}'"));
             }
         }
+        if let Value::Boolean(b) = fex.get::<Value>("trash")? {
+            config.trash = b;
+        }
         if let Value::Integer(n) = fex.get::<Value>("pane_ratio")? {
             config.pane_ratio = (n as u16).clamp(15, 85);
         }
@@ -880,6 +883,10 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "help" => Some(Action::ToggleHelp),
         "refresh" => Some(Action::Refresh),
         "calc_dir_sizes" | "dir_sizes" => Some(Action::CalcDirSizes),
+        "filter" => Some(Action::StartFilter),
+        "fuzzy_find" | "fuzzy" => Some(Action::StartFuzzyFind),
+        "copy_path" => Some(Action::CopyPath),
+        "subshell" | "shell" => Some(Action::Subshell),
         _ => None,
     }
 }

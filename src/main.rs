@@ -5,11 +5,15 @@ mod fs_entry;
 mod input;
 mod ops;
 mod preview;
+mod prompt;
+mod search;
 mod ui;
+mod watcher;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -23,8 +27,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::Picker;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
-use crate::app::{App, InputMode, PromptKind, TaskResult};
+use crate::app::{App, FuzzyState, InputMode, PromptKind, TaskResult};
 use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
 use crate::config::{CliOverrides, Config, parse_sort_mode, resolve_default_editor};
 use crate::dir_size::{DirSizeRequest, spawn_dir_size_worker};
@@ -32,6 +37,11 @@ use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event};
 use crate::ops::Clipboard;
 use crate::preview::spawn_preview_worker;
+use crate::prompt::PromptState;
+use crate::search::{FuzzyBatch, spawn_fuzzy_walk};
+use crate::watcher::DirWatcher;
+
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -143,6 +153,26 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+struct Channels {
+    preview_tx: mpsc::UnboundedSender<preview::PreviewRequest>,
+    dir_size_tx: mpsc::UnboundedSender<DirSizeRequest>,
+    op_tx: mpsc::UnboundedSender<TaskResult>,
+    fuzzy_tx: mpsc::UnboundedSender<FuzzyBatch>,
+}
+
+enum SuspendAction {
+    Open(OpenSpec),
+    BulkRename(Vec<PathBuf>),
+    Subshell,
+}
+
+struct OpenSpec {
+    program: String,
+    args: Vec<String>,
+    terminal: bool,
+    reload_path: Option<PathBuf>,
+}
+
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     start_dir: PathBuf,
@@ -155,25 +185,38 @@ async fn run_app(
     let (preview_tx, mut preview_rx) = spawn_preview_worker(picker, preview_cfg);
     let (dir_size_tx, mut dir_size_rx) = spawn_dir_size_worker();
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
+    let (fuzzy_tx, mut fuzzy_rx) = mpsc::unbounded_channel::<FuzzyBatch>();
+    let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
+
+    let mut watcher = DirWatcher::new(watch_tx);
+    watcher.watch(&app.cwd);
+
+    let channels = Channels {
+        preview_tx,
+        dir_size_tx,
+        op_tx,
+        fuzzy_tx,
+    };
 
     if let Some(first_warn) = lua.startup_warnings.first() {
         app.set_error(format!("Config warning: {first_warn}"));
     }
 
-    // Apply any commands queued during init.lua / plugin startup.
-    let _ = apply_lua_commands(&mut app, &lua, &preview_tx, &dir_size_tx, &op_tx);
+    let _ = apply_lua_commands(&mut app, &lua, &channels);
+    watcher.watch(&app.cwd);
 
     if let Some(req) = app.make_preview_request() {
-        let _ = preview_tx.send(req);
+        let _ = channels.preview_tx.send(req);
     }
-    let _ = dir_size_tx.send(app.make_dir_size_request(false));
+    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
     if let Some(entry) = app.selected_entry().cloned() {
         let errs = lua.dispatch_select(&entry);
         report_lua_errors(&mut app, &errs);
-        let _ = apply_lua_commands(&mut app, &lua, &preview_tx, &dir_size_tx, &op_tx);
+        let _ = apply_lua_commands(&mut app, &lua, &channels);
     }
 
     let mut events = EventStream::new();
+    let mut watch_deadline: Option<Instant> = None;
 
     loop {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
@@ -181,6 +224,13 @@ async fn run_app(
         if app.should_quit {
             break;
         }
+
+        let watch_sleep = async {
+            match watch_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             maybe_event = events.next() => {
@@ -194,79 +244,52 @@ async fn run_app(
                         }
                         app.clear_status();
 
-                        let mut open_target: Option<OpenSpec> = None;
+                        let suspend: Option<SuspendAction> =
+                            if matches!(app.mode, InputMode::Normal) {
+                                let (hook_outcome, errs) =
+                                    lua.dispatch_key(key, &app.cwd, app.selected_entry());
+                                report_lua_errors(&mut app, &errs);
 
-                        if matches!(app.mode, InputMode::Normal) {
-                            let (hook_outcome, errs) =
-                                lua.dispatch_key(key, &app.cwd, app.selected_entry());
-                            report_lua_errors(&mut app, &errs);
+                                let from_cmds = apply_lua_commands(&mut app, &lua, &channels);
 
-                            let cmd_open = apply_lua_commands(
-                                &mut app,
-                                &lua,
-                                &preview_tx,
-                                &dir_size_tx,
-                                &op_tx,
-                            );
-                            if cmd_open.is_some() {
-                                open_target = cmd_open;
-                            }
-
-                            match hook_outcome {
-                                KeyHookOutcome::Handled => {}
-                                KeyHookOutcome::Action(act) => {
-                                    open_target = handle_action(
-                                        &mut app,
-                                        &lua,
-                                        act,
-                                        &preview_tx,
-                                        &dir_size_tx,
-                                        &op_tx,
-                                    )
-                                    .or(open_target);
-                                }
-                                KeyHookOutcome::Pass => {
-                                    let action = map_key_event(key, &app.mode);
-                                    open_target = handle_action(
-                                        &mut app,
-                                        &lua,
-                                        action,
-                                        &preview_tx,
-                                        &dir_size_tx,
-                                        &op_tx,
-                                    )
-                                    .or(open_target);
-                                }
-                            }
-                        } else {
-                            let action = map_key_event(key, &app.mode);
-                            open_target = handle_action(
-                                &mut app,
-                                &lua,
-                                action,
-                                &preview_tx,
-                                &dir_size_tx,
-                                &op_tx,
-                            );
-                        }
-
-                        if let Some(spec) = open_target {
-                            // Drop EventStream while an interactive terminal command owns stdin.
-                            if spec.terminal {
-                                drop(events);
-                                run_open_spec(terminal, &mut app, &spec);
-                                events = EventStream::new();
-                                if let Some(req) = app.make_preview_request() {
-                                    let _ = preview_tx.send(req);
+                                match hook_outcome {
+                                    KeyHookOutcome::Handled => from_cmds,
+                                    KeyHookOutcome::Action(act) => {
+                                        handle_action(&mut app, &lua, act, &channels).or(from_cmds)
+                                    }
+                                    KeyHookOutcome::Pass => {
+                                        let action = map_key_event(key, &app.mode);
+                                        handle_action(&mut app, &lua, action, &channels)
+                                            .or(from_cmds)
+                                    }
                                 }
                             } else {
-                                run_open_spec(terminal, &mut app, &spec);
+                                let action = map_key_event(key, &app.mode);
+                                handle_action(&mut app, &lua, action, &channels)
+                            };
+
+                        watcher.watch(&app.cwd);
+
+                        if let Some(action) = suspend {
+                            let needs_tty = match &action {
+                                SuspendAction::Open(spec) => spec.terminal,
+                                SuspendAction::BulkRename(_) | SuspendAction::Subshell => true,
+                            };
+                            if needs_tty {
+                                drop(events);
+                                run_suspend_action(terminal, &mut app, action);
+                                events = EventStream::new();
+                                if let Some(req) = app.make_preview_request() {
+                                    let _ = channels.preview_tx.send(req);
+                                }
+                                let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
+                                watch_deadline = None;
+                            } else {
+                                run_suspend_action(terminal, &mut app, action);
                             }
                         }
                     }
-                    Event::Resize(_, _) => {
-                        // Ratatui redraws cleanly on next loop iteration.
-                    }
+                    Event::Resize(_, _) => {}
                     _ => {}
                 }
             }
@@ -276,25 +299,37 @@ async fn run_app(
             Some(dir_size_update) = dir_size_rx.recv() => {
                 app.apply_dir_size_update(dir_size_update);
             }
+            Some(fuzzy_batch) = fuzzy_rx.recv() => {
+                app.apply_fuzzy_batch(fuzzy_batch);
+            }
+            Some(()) = watch_rx.recv() => {
+                while watch_rx.try_recv().is_ok() {}
+                if !app.op_in_progress {
+                    watch_deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+                }
+            }
+            _ = watch_sleep => {
+                watch_deadline = None;
+                app.invalidate_dir_size_cache();
+                if app.reload_dir(None).is_ok() {
+                    if let Some(req) = app.make_preview_request() {
+                        let _ = channels.preview_tx.send(req);
+                    }
+                    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
+                }
+            }
             Some(task_res) = op_rx.recv() => {
                 if app.apply_task_result(task_res) {
                     if let Some(req) = app.make_preview_request() {
-                        let _ = preview_tx.send(req);
+                        let _ = channels.preview_tx.send(req);
                     }
-                    let _ = dir_size_tx.send(app.make_dir_size_request(false));
+                    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                 }
             }
         }
     }
 
     Ok(app.cwd)
-}
-
-struct OpenSpec {
-    program: String,
-    args: Vec<String>,
-    terminal: bool,
-    reload_path: Option<PathBuf>,
 }
 
 fn report_lua_errors(app: &mut App, errors: &[String]) {
@@ -306,11 +341,9 @@ fn report_lua_errors(app: &mut App, errors: &[String]) {
 fn apply_lua_commands(
     app: &mut App,
     lua: &LuaRuntime,
-    preview_tx: &mpsc::UnboundedSender<preview::PreviewRequest>,
-    dir_size_tx: &mpsc::UnboundedSender<DirSizeRequest>,
-    op_tx: &mpsc::UnboundedSender<TaskResult>,
-) -> Option<OpenSpec> {
-    let mut pending_open = None;
+    channels: &Channels,
+) -> Option<SuspendAction> {
+    let mut pending = None;
     for cmd in lua.drain_commands() {
         match cmd {
             LuaHostCommand::Cd(path) => {
@@ -320,10 +353,10 @@ fn apply_lua_commands(
                         if app.cwd != prev {
                             let errs = lua.dispatch_cd(&app.cwd, &prev);
                             report_lua_errors(app, &errs);
-                            let _ = dir_size_tx.send(app.make_dir_size_request(false));
+                            let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                         }
                         if let Some(req) = app.make_preview_request() {
-                            let _ = preview_tx.send(req);
+                            let _ = channels.preview_tx.send(req);
                         }
                         if let Some(entry) = app.selected_entry().cloned() {
                             let errs = lua.dispatch_select(&entry);
@@ -336,29 +369,48 @@ fn apply_lua_commands(
             LuaHostCommand::Notify(msg) => app.set_info(msg),
             LuaHostCommand::NotifyError(msg) => app.set_error(msg),
             LuaHostCommand::Action(act) => {
-                if let Some(spec) = handle_action(app, lua, act, preview_tx, dir_size_tx, op_tx) {
-                    pending_open = Some(spec);
+                if let Some(s) = handle_action(app, lua, act, channels) {
+                    pending = Some(s);
                 }
             }
             LuaHostCommand::Quit => app.should_quit = true,
         }
     }
-    pending_open
+    pending
+}
+
+fn edit_active_prompt(app: &mut App, edit: impl FnOnce(&mut PromptState)) -> bool {
+    match &mut app.mode {
+        InputMode::Prompt { prompt, .. } => {
+            edit(prompt);
+            false
+        }
+        InputMode::Filter(prompt) => {
+            edit(prompt);
+            let query = prompt.as_str().to_string();
+            app.set_filter_query(Some(query));
+            true
+        }
+        InputMode::FuzzyFind(state) => {
+            edit(&mut state.prompt);
+            state.recompute_matches();
+            false
+        }
+        _ => false,
+    }
 }
 
 fn handle_action(
     app: &mut App,
     lua: &LuaRuntime,
     action: Action,
-    preview_tx: &mpsc::UnboundedSender<preview::PreviewRequest>,
-    dir_size_tx: &mpsc::UnboundedSender<DirSizeRequest>,
-    op_tx: &mpsc::UnboundedSender<TaskResult>,
-) -> Option<OpenSpec> {
+    channels: &Channels,
+) -> Option<SuspendAction> {
     let prev_cwd = app.cwd.clone();
     let prev_selected = app.selected_entry().map(|e| e.path.clone());
     let mut needs_preview = false;
     let mut needs_dir_sizes = false;
-    let mut open_spec = None;
+    let mut suspend_action = None;
 
     match action {
         Action::None => {}
@@ -383,8 +435,8 @@ fn handle_action(
                         Ok(()) => needs_preview = true,
                         Err(err) => app.set_error(format!("{err}")),
                     }
-                } else {
-                    open_spec = resolve_open_spec(app, lua, &entry, preview_tx, dir_size_tx, op_tx);
+                } else if let Some(spec) = resolve_open_spec(app, lua, &entry, channels) {
+                    suspend_action = Some(SuspendAction::Open(spec));
                 }
             }
         }
@@ -411,12 +463,35 @@ fn handle_action(
         Action::ClearMarks => app.clear_marks(),
         Action::YankCopy => app.yank_copy(),
         Action::YankCut => app.yank_cut(),
+        Action::CopyPath => {
+            let targets = app.active_targets();
+            if !targets.is_empty() {
+                let joined = targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let backend = ops::copy_to_system_clipboard(&joined);
+                // Always emit OSC 52 as well when no native clipboard CLI succeeded.
+                if backend.is_none() {
+                    let seq = ops::osc52_clipboard_sequence(&joined);
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(seq.as_bytes());
+                    let _ = stdout.flush();
+                }
+                let via = backend.unwrap_or("OSC 52");
+                app.set_info(format!("Copied {} path(s) ({via})", targets.len()));
+            }
+        }
+        Action::Subshell => {
+            suspend_action = Some(SuspendAction::Subshell);
+        }
         Action::Paste => {
             if app.op_in_progress {
                 app.set_error("Another file operation is already running");
             } else if let Some(clip) = app.clipboard.clone() {
                 let dest_dir = app.cwd.clone();
-                let tx = op_tx.clone();
+                let tx = channels.op_tx.clone();
                 app.op_in_progress = true;
                 tokio::task::spawn_blocking(move || {
                     let result = match clip {
@@ -446,19 +521,41 @@ fn handle_action(
         Action::StartDelete => {
             let targets = app.active_targets();
             if !targets.is_empty() {
-                app.mode = InputMode::ConfirmDelete(targets);
+                app.mode = InputMode::ConfirmDelete {
+                    targets,
+                    allow_trash: app.config.trash,
+                };
             }
         }
-        Action::ConfirmDelete => {
-            if let InputMode::ConfirmDelete(targets) =
+        Action::ConfirmTrash => {
+            if let InputMode::ConfirmDelete { targets, .. } =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                let tx = op_tx.clone();
+                let tx = channels.op_tx.clone();
+                app.op_in_progress = true;
+                tokio::task::spawn_blocking(move || {
+                    let result = match ops::trash_entries(&targets) {
+                        Ok(n) => TaskResult::Ok {
+                            message: format!("Moved {n} item(s) to Trash"),
+                            select_path: None,
+                            clear_clipboard: false,
+                        },
+                        Err(e) => TaskResult::Err(format!("Trash failed: {e}")),
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+        }
+        Action::ConfirmPermanentDelete => {
+            if let InputMode::ConfirmDelete { targets, .. } =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+            {
+                let tx = channels.op_tx.clone();
                 app.op_in_progress = true;
                 tokio::task::spawn_blocking(move || {
                     let result = match ops::delete_entries(&targets) {
                         Ok(n) => TaskResult::Ok {
-                            message: format!("Deleted {n} item(s)"),
+                            message: format!("Permanently deleted {n} item(s)"),
                             select_path: None,
                             clear_clipboard: false,
                         },
@@ -469,46 +566,114 @@ fn handle_action(
             }
         }
         Action::StartRename => {
-            if let Some(entry) = app.selected_entry() {
+            if app.marked.len() > 1 {
+                suspend_action = Some(SuspendAction::BulkRename(app.active_targets()));
+            } else if let Some(entry) = app.selected_entry() {
                 app.mode = InputMode::Prompt {
                     kind: PromptKind::Rename(entry.path.clone()),
-                    input: entry.name.clone(),
+                    prompt: PromptState::new(entry.name.clone()),
                 };
             }
         }
         Action::StartNewFile => {
             app.mode = InputMode::Prompt {
                 kind: PromptKind::NewFile,
-                input: String::new(),
+                prompt: PromptState::empty(),
             };
         }
         Action::StartNewDir => {
             app.mode = InputMode::Prompt {
                 kind: PromptKind::NewDir,
-                input: String::new(),
+                prompt: PromptState::empty(),
             };
         }
-        Action::PromptChar(c) => {
-            if let InputMode::Prompt { input, .. } = &mut app.mode {
-                input.push(c);
+        Action::StartFilter => {
+            let initial = app.filter.clone().unwrap_or_default();
+            app.mode = InputMode::Filter(PromptState::new(initial));
+        }
+        Action::ClearFilter => {
+            if app.clear_filter() {
+                app.set_info("Filter cleared");
+                needs_preview = true;
             }
+        }
+        Action::StartFuzzyFind => {
+            app.fuzzy_generation = app.fuzzy_generation.wrapping_add(1);
+            let generation = app.fuzzy_generation;
+            let cancel = spawn_fuzzy_walk(
+                generation,
+                app.cwd.clone(),
+                app.show_hidden,
+                channels.fuzzy_tx.clone(),
+            );
+            app.mode = InputMode::FuzzyFind(Box::new(FuzzyState::new(generation, cancel)));
+        }
+        Action::FuzzyMove(delta) => {
+            if let InputMode::FuzzyFind(ref mut state) = app.mode {
+                state.move_selection(delta);
+            }
+        }
+        Action::FuzzySubmit => {
+            let target = match &app.mode {
+                InputMode::FuzzyFind(state) => {
+                    state.selected_match().map(|m| (m.path.clone(), m.is_dir))
+                }
+                _ => None,
+            };
+            app.close_fuzzy();
+            if let Some((path, is_dir)) = target {
+                let (dest_dir, select_path) = if is_dir {
+                    (path, None)
+                } else {
+                    let parent = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| app.cwd.clone());
+                    (parent, Some(path))
+                };
+                match app.change_dir(dest_dir, select_path.as_deref()) {
+                    Ok(()) => needs_preview = true,
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
+        Action::PromptChar(c) => {
+            needs_preview = edit_active_prompt(app, |p| p.insert(c));
         }
         Action::PromptBackspace => {
-            if let InputMode::Prompt { input, .. } = &mut app.mode {
-                input.pop();
-            }
+            needs_preview = edit_active_prompt(app, PromptState::backspace);
         }
-        Action::PromptSubmit => {
-            if let InputMode::Prompt { kind, input } =
-                std::mem::replace(&mut app.mode, InputMode::Normal)
-            {
+        Action::PromptDelete => {
+            needs_preview = edit_active_prompt(app, PromptState::delete);
+        }
+        Action::PromptLeft => {
+            let _ = edit_active_prompt(app, PromptState::move_left);
+        }
+        Action::PromptRight => {
+            let _ = edit_active_prompt(app, PromptState::move_right);
+        }
+        Action::PromptHome => {
+            let _ = edit_active_prompt(app, PromptState::move_home);
+        }
+        Action::PromptEnd => {
+            let _ = edit_active_prompt(app, PromptState::move_end);
+        }
+        Action::PromptClearToStart => {
+            needs_preview = edit_active_prompt(app, PromptState::clear_to_start);
+        }
+        Action::PromptDeleteWord => {
+            needs_preview = edit_active_prompt(app, PromptState::delete_word);
+        }
+        Action::PromptSubmit => match std::mem::replace(&mut app.mode, InputMode::Normal) {
+            InputMode::Prompt { kind, prompt } => {
+                let input = prompt.as_str();
                 let res = match kind {
-                    PromptKind::Rename(target) => ops::rename_entry(&target, &input)
+                    PromptKind::Rename(target) => ops::rename_entry(&target, input)
                         .map(|p| ("Renamed successfully".to_string(), p)),
                     PromptKind::NewFile => {
-                        ops::create_file(&app.cwd, &input).map(|p| ("Created file".to_string(), p))
+                        ops::create_file(&app.cwd, input).map(|p| ("Created file".to_string(), p))
                     }
-                    PromptKind::NewDir => ops::create_dir(&app.cwd, &input)
+                    PromptKind::NewDir => ops::create_dir(&app.cwd, input)
                         .map(|p| ("Created directory".to_string(), p)),
                 };
                 match res {
@@ -525,10 +690,26 @@ fn handle_action(
                     Err(err) => app.set_error(format!("{err}")),
                 }
             }
-        }
-        Action::CancelModal => {
-            app.mode = InputMode::Normal;
-        }
+            InputMode::Filter(prompt) => {
+                app.set_filter_query(Some(prompt.as_str().to_string()));
+                needs_preview = true;
+            }
+            _ => {}
+        },
+        Action::CancelModal => match app.mode {
+            InputMode::Filter(_) => {
+                app.mode = InputMode::Normal;
+                if app.clear_filter() {
+                    needs_preview = true;
+                }
+            }
+            InputMode::FuzzyFind(_) => {
+                app.close_fuzzy();
+            }
+            _ => {
+                app.mode = InputMode::Normal;
+            }
+        },
         Action::ScrollPreview(delta) => {
             app.scroll_preview(delta);
         }
@@ -558,7 +739,7 @@ fn handle_action(
                     "Calculating full sizes for {} dir(s)...",
                     req.dirs.len()
                 ));
-                let _ = dir_size_tx.send(req);
+                let _ = channels.dir_size_tx.send(req);
             }
         }
     }
@@ -567,7 +748,7 @@ fn handle_action(
         needs_dir_sizes = true;
         let errs = lua.dispatch_cd(&app.cwd, &prev_cwd);
         report_lua_errors(app, &errs);
-        let _ = apply_lua_commands(app, lua, preview_tx, dir_size_tx, op_tx);
+        let _ = apply_lua_commands(app, lua, channels);
     }
 
     let now_selected = app.selected_entry().cloned();
@@ -576,31 +757,29 @@ fn handle_action(
     {
         let errs = lua.dispatch_select(entry);
         report_lua_errors(app, &errs);
-        let _ = apply_lua_commands(app, lua, preview_tx, dir_size_tx, op_tx);
+        let _ = apply_lua_commands(app, lua, channels);
     }
 
     if needs_preview && let Some(req) = app.make_preview_request() {
-        let _ = preview_tx.send(req);
+        let _ = channels.preview_tx.send(req);
     }
 
     if needs_dir_sizes {
-        let _ = dir_size_tx.send(app.make_dir_size_request(false));
+        let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
     }
 
-    open_spec
+    suspend_action
 }
 
 fn resolve_open_spec(
     app: &mut App,
     lua: &LuaRuntime,
     entry: &FileEntry,
-    preview_tx: &mpsc::UnboundedSender<preview::PreviewRequest>,
-    dir_size_tx: &mpsc::UnboundedSender<DirSizeRequest>,
-    op_tx: &mpsc::UnboundedSender<TaskResult>,
+    channels: &Channels,
 ) -> Option<OpenSpec> {
     let (outcome, errs) = lua.dispatch_open(entry);
     report_lua_errors(app, &errs);
-    let _ = apply_lua_commands(app, lua, preview_tx, dir_size_tx, op_tx);
+    let _ = apply_lua_commands(app, lua, channels);
 
     match outcome {
         OpenHookOutcome::Handled => None,
@@ -643,36 +822,110 @@ fn resolve_open_spec(
     }
 }
 
-fn run_open_spec(
+fn run_suspend_action(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
-    spec: &OpenSpec,
+    action: SuspendAction,
 ) {
-    if spec.terminal {
-        restore_terminal(terminal);
-        let status = Command::new(&spec.program).args(&spec.args).status();
+    match action {
+        SuspendAction::Open(spec) => {
+            if spec.terminal {
+                restore_terminal(terminal);
+                let status = Command::new(&spec.program).args(&spec.args).status();
+                let _ = enable_raw_mode();
+                let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+                let _ = terminal.clear();
 
-        let _ = enable_raw_mode();
-        let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
-        let _ = terminal.clear();
-
-        match status {
-            Ok(s) if s.success() => {
-                let _ = app.reload_dir(spec.reload_path.as_deref());
+                match status {
+                    Ok(s) if s.success() => {
+                        app.invalidate_dir_size_cache();
+                        let _ = app.reload_dir(spec.reload_path.as_deref());
+                    }
+                    Ok(s) => app.set_error(format!("'{}' exited with {s}", spec.program)),
+                    Err(err) => {
+                        app.set_error(format!("Failed to launch '{}': {err}", spec.program))
+                    }
+                }
+            } else {
+                match Command::new(&spec.program)
+                    .args(&spec.args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(_) => app.set_info(format!("Opened with {}", spec.program)),
+                    Err(err) => {
+                        app.set_error(format!("Failed to launch '{}': {err}", spec.program))
+                    }
+                }
             }
-            Ok(s) => app.set_error(format!("'{}' exited with {s}", spec.program)),
-            Err(err) => app.set_error(format!("Failed to launch '{}': {err}", spec.program)),
         }
-    } else {
-        match Command::new(&spec.program)
-            .args(&spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(_) => app.set_info(format!("Opened with {}", spec.program)),
-            Err(err) => app.set_error(format!("Failed to launch '{}': {err}", spec.program)),
+        SuspendAction::BulkRename(targets) => {
+            let editor = resolve_default_editor(app.config.editor.as_deref());
+            let tmp_path =
+                std::env::temp_dir().join(format!("fex-bulk-rename-{}.txt", std::process::id()));
+            let initial_lines = targets
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+
+            if let Err(err) = std::fs::write(&tmp_path, &initial_lines) {
+                app.set_error(format!("Bulk rename failed: {err}"));
+                return;
+            }
+
+            restore_terminal(terminal);
+            let status = Command::new(&editor).arg(&tmp_path).status();
+            let _ = enable_raw_mode();
+            let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+            let _ = terminal.clear();
+
+            match status {
+                Ok(s) if s.success() => match std::fs::read_to_string(&tmp_path) {
+                    Ok(edited) => {
+                        let new_names: Vec<String> = edited.lines().map(str::to_string).collect();
+                        match ops::apply_bulk_rename(&targets, &new_names) {
+                            Ok(0) => app.set_info("Bulk rename: no changes"),
+                            Ok(n) => {
+                                app.marked.clear();
+                                app.invalidate_dir_size_cache();
+                                let _ = app.reload_dir(None);
+                                app.set_info(format!("Renamed {n} item(s)"));
+                            }
+                            Err(err) => app.set_error(format!("Bulk rename: {err}")),
+                        }
+                    }
+                    Err(err) => app.set_error(format!("Failed reading rename list: {err}")),
+                },
+                Ok(s) => app.set_error(format!("'{editor}' exited with {s}; rename cancelled")),
+                Err(err) => app.set_error(format!("Failed to launch '{editor}': {err}")),
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        SuspendAction::Subshell => {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+            restore_terminal(terminal);
+            let status = Command::new(&shell)
+                .current_dir(&app.cwd)
+                .env("FEX_LEVEL", "1")
+                .status();
+            let _ = enable_raw_mode();
+            let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+            let _ = terminal.clear();
+
+            app.invalidate_dir_size_cache();
+            let _ = app.reload_dir(None);
+            match status {
+                Ok(_) => app.set_info("Returned from subshell"),
+                Err(err) => app.set_error(format!("Failed to launch '{shell}': {err}")),
+            }
         }
     }
 }

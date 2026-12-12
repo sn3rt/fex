@@ -12,6 +12,7 @@ local fex = require("fex")
 fex.show_hidden = false
 fex.sort = "name"          -- "name" | "size" | "mtime" | "ext"
 fex.dir_size = "auto"      -- "auto" (capped background scan) | "on_demand" (press D) | "off"
+fex.trash = true           -- true: d moves to Trash ([P] permanent); false: d deletes permanently
 fex.pane_ratio = 45        -- left pane percentage (15..85)
 
 if fex.has_executable("nvim") then
@@ -39,6 +40,8 @@ fex.theme = {
 }
 
 -- Keyed bindings (Rule 2: idempotent map; later assignment replaces earlier)
+-- Built-in action names include: "toggle_hidden", "cycle_sort", "filter", "fuzzy_find",
+-- "copy_path", "subshell", "calc_dir_sizes", "enter", "open", "parent", "refresh", "help", "quit"
 fex.keys["f4"] = "toggle_hidden"
 fex.keys["ctrl-h"] = "toggle_hidden"
 fex.keys["alt-p"] = function()

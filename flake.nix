@@ -35,7 +35,7 @@
       {
         packages.default = rustPlatform.buildRustPackage {
           pname = "fex";
-          version = "0.1.0";
+          version = "0.2.0";
           src = self;
 
           cargoLock = {
@@ -44,25 +44,20 @@
 
           nativeBuildInputs = [
             pkgs.makeWrapper
-            pkgs.pkg-config
-          ];
-
-          buildInputs = [
-            pkgs.chafa
-            pkgs.glib
           ];
 
           nativeCheckInputs = [
             pkgs.ffmpeg
+            pkgs.poppler-utils
           ];
 
           postInstall = ''
             wrapProgram $out/bin/fex \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils ]}
           '';
 
           meta = with pkgs.lib; {
-            description = "Fast async 2-pane terminal file manager with media previews";
+            description = "Fast async 2-pane terminal file manager with media previews and Lua config";
             mainProgram = "fex";
             platforms = platforms.unix;
           };
@@ -71,10 +66,8 @@
         devShells.default = pkgs.mkShell {
           packages = [
             rustToolchain
-            pkgs.pkg-config
-            pkgs.chafa
-            pkgs.glib
             pkgs.ffmpeg
+            pkgs.poppler-utils
           ];
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

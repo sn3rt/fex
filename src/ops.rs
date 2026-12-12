@@ -1,9 +1,15 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+
+use crate::config::executable_on_path;
 
 #[derive(Debug, Clone)]
 pub enum Clipboard {
@@ -176,6 +182,125 @@ pub fn delete_entries(targets: &[PathBuf]) -> Result<usize> {
     Ok(count)
 }
 
+pub fn trash_entries(targets: &[PathBuf]) -> Result<usize> {
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    trash::delete_all(targets).context("failed to move item(s) to Trash")?;
+    Ok(targets.len())
+}
+
+pub fn apply_bulk_rename(originals: &[PathBuf], new_names: &[String]) -> Result<usize> {
+    if originals.len() != new_names.len() {
+        bail!(
+            "line count mismatch: expected {} name(s), got {}",
+            originals.len(),
+            new_names.len()
+        );
+    }
+
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(originals.len());
+    let mut seen_dests: HashSet<PathBuf> = HashSet::new();
+
+    for (src, raw_name) in originals.iter().zip(new_names.iter()) {
+        let valid = validate_entry_name(raw_name)?;
+        let parent = src.parent().context("cannot rename root path")?;
+        let dst = parent.join(valid);
+        if !seen_dests.insert(dst.clone()) {
+            bail!("duplicate target name '{}'", valid);
+        }
+        pairs.push((src.clone(), dst));
+    }
+
+    // Filter out entries whose name did not change.
+    let moving: Vec<(PathBuf, PathBuf)> =
+        pairs.into_iter().filter(|(src, dst)| src != dst).collect();
+    if moving.is_empty() {
+        return Ok(0);
+    }
+
+    let moving_sources: HashSet<&PathBuf> = moving.iter().map(|(src, _)| src).collect();
+    for (_, dst) in &moving {
+        if !moving_sources.contains(dst) && (dst.exists() || fs::symlink_metadata(dst).is_ok()) {
+            bail!("target '{}' already exists", dst.display());
+        }
+    }
+
+    // Phase 1: stage all moving files to temporary sibling paths so cycles (a <-> b) succeed.
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(moving.len());
+    for (idx, (src, dst)) in moving.into_iter().enumerate() {
+        let parent = src.parent().context("cannot rename root path")?;
+        let mut attempt = 0u32;
+        let tmp = loop {
+            let candidate = parent.join(format!(".fex-bulk-rename-{pid}-{idx}-{attempt}"));
+            if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
+            }
+            attempt += 1;
+        };
+        if let Err(err) = fs::rename(&src, &tmp) {
+            // Roll back any already-staged entries.
+            for (orig_src, orig_tmp, _) in staged.into_iter().rev() {
+                let _ = fs::rename(orig_tmp, orig_src);
+            }
+            return Err(err)
+                .with_context(|| format!("failed to stage rename for {}", src.display()));
+        }
+        staged.push((src, tmp, dst));
+    }
+
+    // Phase 2: move staged entries to their final destinations.
+    let count = staged.len();
+    for (_, tmp, dst) in staged {
+        fs::rename(&tmp, &dst)
+            .with_context(|| format!("failed to finalize rename to {}", dst.display()))?;
+    }
+
+    Ok(count)
+}
+
+pub fn copy_to_system_clipboard(text: &str) -> Option<&'static str> {
+    let mut candidates: Vec<(&'static str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && executable_on_path("wl-copy") {
+        candidates.push(("wl-copy", &[]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if executable_on_path("xclip") {
+            candidates.push(("xclip", &["-selection", "clipboard"]));
+        }
+        if executable_on_path("xsel") {
+            candidates.push(("xsel", &["--clipboard", "--input"]));
+        }
+    }
+    if cfg!(target_os = "macos") && executable_on_path("pbcopy") {
+        candidates.push(("pbcopy", &[]));
+    }
+
+    for (cmd, args) in candidates {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Some(cmd);
+            }
+        }
+    }
+    None
+}
+
+pub fn osc52_clipboard_sequence(text: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    format!("\x1b]52;c;{encoded}\x07")
+}
+
 fn validate_entry_name(name: &str) -> Result<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -282,5 +407,37 @@ mod tests {
 
         delete_entries(std::slice::from_ref(&sub)).unwrap();
         assert!(!sub.exists());
+    }
+
+    #[test]
+    fn bulk_rename_handles_swaps_and_rejects_collisions() {
+        let root = TempDir::new().unwrap();
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        let untouched = root.path().join("keep.txt");
+        fs::write(&a, "from-a").unwrap();
+        fs::write(&b, "from-b").unwrap();
+        fs::write(&untouched, "stay").unwrap();
+
+        // Cyclic swap a.txt <-> b.txt must succeed cleanly.
+        let moved = apply_bulk_rename(
+            &[a.clone(), b.clone()],
+            &["b.txt".to_string(), "a.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(moved, 2);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "from-b");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "from-a");
+
+        // Reject collision with untouched file, duplicate targets, and mismatched counts.
+        assert!(apply_bulk_rename(std::slice::from_ref(&a), &["keep.txt".to_string()]).is_err());
+        assert!(
+            apply_bulk_rename(
+                &[a.clone(), b.clone()],
+                &["same.txt".to_string(), "same.txt".to_string()]
+            )
+            .is_err()
+        );
+        assert!(apply_bulk_rename(&[a, b], &["only_one.txt".to_string()]).is_err());
     }
 }
