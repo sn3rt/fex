@@ -1,27 +1,71 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    Config as NotifyConfig, Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode,
+    Watcher,
+};
 use tokio::sync::mpsc;
 
+const POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
+
+enum WatcherBackend {
+    Native(RecommendedWatcher),
+    Poll(PollWatcher),
+}
+
+impl WatcherBackend {
+    fn new<F>(handler: F, compare_contents: bool) -> Option<Self>
+    where
+        F: Fn(notify::Result<Event>) + Send + Sync + Clone + 'static,
+    {
+        if let Ok(native) = notify::recommended_watcher(handler.clone()) {
+            return Some(Self::Native(native));
+        }
+        // Fallback when inotify instance limits (e.g. fs.inotify.max_user_instances=128)
+        // are exhausted on the host.
+        let cfg = NotifyConfig::default()
+            .with_poll_interval(POLL_FALLBACK_INTERVAL)
+            .with_compare_contents(compare_contents);
+        PollWatcher::new(handler, cfg).ok().map(Self::Poll)
+    }
+
+    fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        match self {
+            Self::Native(w) => w.watch(path, mode),
+            Self::Poll(w) => w.watch(path, mode),
+        }
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        match self {
+            Self::Native(w) => w.unwatch(path),
+            Self::Poll(w) => w.unwatch(path),
+        }
+    }
+}
+
 pub struct DirWatcher {
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<WatcherBackend>,
     watched_dir: Option<PathBuf>,
 }
 
 impl DirWatcher {
     pub fn new(tx: mpsc::UnboundedSender<()>) -> Self {
-        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                // Ignore read-only access events so opening files for preview
-                // never triggers an infinite reload loop.
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
+        let watcher = WatcherBackend::new(
+            move |res: notify::Result<Event>| {
+                if let Ok(event) = res {
+                    // Ignore read-only access events so opening files for preview
+                    // never triggers an infinite reload loop.
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    let _ = tx.send(());
                 }
-                let _ = tx.send(());
-            }
-        })
-        .ok();
+            },
+            false,
+        );
 
         Self {
             watcher,
@@ -48,27 +92,29 @@ impl DirWatcher {
 /// Watches config directories (never individual files) so atomic `mv` replacements
 /// of `init.lua` or `lua/palette.lua` continue triggering reload notifications.
 pub struct ConfigWatcher {
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<WatcherBackend>,
     watched_dirs: HashSet<PathBuf>,
 }
 
 impl ConfigWatcher {
     pub fn new(tx: mpsc::UnboundedSender<()>) -> Self {
-        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
+        let watcher = WatcherBackend::new(
+            move |res: notify::Result<Event>| {
+                if let Ok(event) = res {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    let relevant = event.paths.is_empty()
+                        || event.paths.iter().any(|p| {
+                            p.extension().and_then(|e| e.to_str()) == Some("lua") || p.is_dir()
+                        });
+                    if relevant {
+                        let _ = tx.send(());
+                    }
                 }
-                let relevant = event.paths.is_empty()
-                    || event.paths.iter().any(|p| {
-                        p.extension().and_then(|e| e.to_str()) == Some("lua") || p.is_dir()
-                    });
-                if relevant {
-                    let _ = tx.send(());
-                }
-            }
-        })
-        .ok();
+            },
+            true,
+        );
 
         Self {
             watcher,
@@ -108,7 +154,6 @@ impl ConfigWatcher {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::Duration;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -134,7 +179,7 @@ mod tests {
             .expect("watch channel closed");
 
         // Drain any burst events before second mv
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         while rx.try_recv().is_ok() {}
 
         // Second atomic mv replacement — proves directory watch did NOT lose track

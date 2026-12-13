@@ -91,6 +91,7 @@ pub enum InputMode {
         targets: Vec<PathBuf>,
         allow_trash: bool,
     },
+    ConfirmDrop(Vec<PathBuf>),
     Prompt {
         kind: PromptKind,
         prompt: PromptState,

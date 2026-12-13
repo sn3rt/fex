@@ -68,6 +68,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             targets,
             allow_trash,
         } => render_confirm_delete(frame, targets, *allow_trash, &theme),
+        InputMode::ConfirmDrop(sources) => render_confirm_drop(frame, sources, &app.cwd, &theme),
         InputMode::Prompt { kind, prompt } => render_prompt(frame, kind.title(), prompt, &theme),
         InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state, &theme),
         InputMode::Help => render_help_modal(frame, &theme),
@@ -769,6 +770,78 @@ fn render_confirm_delete(
     );
 }
 
+fn render_confirm_drop(
+    frame: &mut Frame,
+    sources: &[std::path::PathBuf],
+    cwd: &std::path::Path,
+    theme: &ThemeConfig,
+) {
+    let area = centered_rect(64, 46, frame.area());
+    frame.render_widget(Clear, area);
+
+    let dest_label = abbreviate_home(cwd);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" Dropped {} item(s) onto {dest_label}", sources.len()),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    for p in sources.iter().take(6) {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.display().to_string());
+        lines.push(Line::from(format!("   - {name}")));
+    }
+    if sources.len() > 6 {
+        lines.push(Line::from(format!("   ... and {} more", sources.len() - 6)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " [c/Enter] ",
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Copy   "),
+        Span::styled(
+            "[m] ",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Move   "),
+        Span::styled(
+            "[g] ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Jump   "),
+        Span::styled("[Esc] ", Style::default().fg(theme.muted)),
+        Span::raw("Cancel"),
+    ]));
+
+    let block = Block::default()
+        .title(" Dropped Files ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn render_prompt(frame: &mut Frame, title: &str, prompt: &PromptState, theme: &ThemeConfig) {
     let area = centered_rect(58, 22, frame.area());
     frame.render_widget(Clear, area);
@@ -914,6 +987,8 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig) {
         ("Space / v", "Toggle mark / clear marks"),
         ("y / x / p", "Copy (yank) / cut / paste"),
         ("Y", "Copy selected or marked path(s) to clipboard"),
+        ("Ctrl-y", "Copy file(s) to OS clipboard (text/uri-list)"),
+        ("Ctrl-g", "Drag file(s) out via ripdrag / dragon / blobdrop"),
         ("r", "Rename (or bulk rename in $EDITOR when marked)"),
         ("a / A", "Create new file / directory"),
         ("d / Delete", "Trash or delete selected / marked items"),
@@ -1108,6 +1183,9 @@ mod tests {
             1,
             Arc::new(AtomicBool::new(false)),
         )));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        app.mode = InputMode::ConfirmDrop(vec![dir.path().join("hello.rs")]);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
 
         app.mode = InputMode::Help;

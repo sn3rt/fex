@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod dir_size;
+mod drop;
 mod fs_entry;
 mod input;
 mod ops;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use crossterm::event::{DisableBracketedPaste, Event, KeyEventKind};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -33,7 +34,8 @@ use tokio::time::Instant;
 use crate::app::{App, FuzzyState, InputMode, PromptKind, TaskResult};
 use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
 use crate::config::{
-    CliOverrides, Config, parse_sort_mode, resolve_default_editor, resolve_default_opener,
+    CliOverrides, Config, DropAction, parse_sort_mode, resolve_default_editor,
+    resolve_default_opener,
 };
 use crate::dir_size::{DirSizeRequest, spawn_dir_size_worker};
 use crate::fs_entry::{FileEntry, FileKind};
@@ -87,7 +89,7 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
         original(info);
     }));
 }
@@ -95,7 +97,8 @@ fn install_panic_hook() {
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode().context("failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
+        .context("failed to enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("failed to initialize ratatui terminal")
 }
@@ -116,7 +119,12 @@ fn reenter_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
     // (application cursor keys, application keypad, bracketed paste) before resuming TUI.
     let backend = terminal.backend_mut();
     let _ = backend.write_all(b"\x1b[?1l\x1b>");
-    let _ = execute!(backend, DisableBracketedPaste, EnterAlternateScreen);
+    let _ = execute!(
+        backend,
+        DisableBracketedPaste,
+        EnterAlternateScreen,
+        EnableBracketedPaste
+    );
     let _ = backend.flush();
 
     enable_raw_mode().context("failed to re-enable raw mode")?;
@@ -401,6 +409,11 @@ async fn run_app(
                             }
                         }
                     }
+                    Event::Paste(text) => {
+                        app.clear_status();
+                        handle_paste_event(&mut app, &text, &channels);
+                        watcher.watch(&app.cwd);
+                    }
                     Event::Resize(_, _) => {}
                     _ => {}
                 }
@@ -637,6 +650,62 @@ fn handle_action(
                 }
                 let via = backend.unwrap_or("OSC 52");
                 app.set_info(format!("Copied {} path(s) ({via})", targets.len()));
+            }
+        }
+        Action::CopyFile => {
+            let targets = app.active_targets();
+            if !targets.is_empty() {
+                match ops::copy_files_to_clipboard(&targets) {
+                    Ok(via) => {
+                        app.set_info(format!("Copied {} file(s) as URI ({via})", targets.len()));
+                    }
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
+        Action::DragOut => {
+            let targets = app.active_targets();
+            if !targets.is_empty() {
+                match ops::spawn_drag_source(&targets, app.config.drag_cmd.as_ref()) {
+                    Ok(tool) => {
+                        app.set_info(format!("Drag ready for {} item(s) ({tool})", targets.len()));
+                    }
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
+        Action::ConfirmDropCopy => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+            {
+                spawn_drop_transfer(app, sources, false, &channels.op_tx);
+            }
+        }
+        Action::ConfirmDropMove => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+            {
+                spawn_drop_transfer(app, sources, true, &channels.op_tx);
+            }
+        }
+        Action::ConfirmDropJump => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+                && let Some(first) = sources.into_iter().next()
+            {
+                let (dest_dir, select_path) = if first.is_dir() {
+                    (first, None)
+                } else {
+                    let parent = first
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| app.cwd.clone());
+                    (parent, Some(first))
+                };
+                match app.change_dir(dest_dir, select_path.as_deref()) {
+                    Ok(()) => needs_preview = true,
+                    Err(err) => app.set_error(format!("{err}")),
+                }
             }
         }
         Action::Subshell => {
@@ -933,6 +1002,81 @@ fn handle_action(
     }
 
     suspend_action
+}
+
+fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {
+    match &app.mode {
+        InputMode::Prompt { .. } | InputMode::Filter(_) | InputMode::FuzzyFind(_) => {
+            let sanitized = text.replace(['\r', '\n'], " ");
+            let needs_preview = edit_active_prompt(app, |p| {
+                for ch in sanitized.chars() {
+                    p.insert(ch);
+                }
+            });
+            if needs_preview {
+                if let Some(req) = app.make_preview_request() {
+                    let _ = channels.preview_tx.send(req);
+                }
+                let _ = channels.video_tx.send(app.video_command_for_selection());
+            }
+        }
+        InputMode::Normal => {
+            let dropped = drop::parse_dropped_paths(text);
+            if dropped.is_empty() {
+                app.set_info("Ignored paste (not local file paths)");
+                return;
+            }
+            match app.config.drop_action {
+                DropAction::Ask => {
+                    app.mode = InputMode::ConfirmDrop(dropped);
+                }
+                DropAction::Copy => {
+                    spawn_drop_transfer(app, dropped, false, &channels.op_tx);
+                }
+                DropAction::Move => {
+                    spawn_drop_transfer(app, dropped, true, &channels.op_tx);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spawn_drop_transfer(
+    app: &mut App,
+    sources: Vec<PathBuf>,
+    is_move: bool,
+    op_tx: &mpsc::UnboundedSender<TaskResult>,
+) {
+    if app.op_in_progress {
+        app.set_error("Another file operation is already running");
+        return;
+    }
+    let dest_dir = app.cwd.clone();
+    let tx = op_tx.clone();
+    app.op_in_progress = true;
+    tokio::task::spawn_blocking(move || {
+        let result = if is_move {
+            match ops::move_entries(&sources, &dest_dir) {
+                Ok(n) => TaskResult::Ok {
+                    message: format!("Moved {n} dropped item(s)"),
+                    select_path: None,
+                    clear_clipboard: false,
+                },
+                Err(e) => TaskResult::Err(format!("Drop move failed: {e}")),
+            }
+        } else {
+            match ops::copy_entries(&sources, &dest_dir) {
+                Ok(n) => TaskResult::Ok {
+                    message: format!("Copied {n} dropped item(s)"),
+                    select_path: None,
+                    clear_clipboard: false,
+                },
+                Err(e) => TaskResult::Err(format!("Drop copy failed: {e}")),
+            }
+        };
+        let _ = tx.send(result);
+    });
 }
 
 fn resolve_open_spec(

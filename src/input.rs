@@ -21,10 +21,15 @@ pub enum Action {
     YankCut,
     Paste,
     CopyPath,
+    CopyFile,
+    DragOut,
     Subshell,
     StartDelete,
     ConfirmTrash,
     ConfirmPermanentDelete,
+    ConfirmDropCopy,
+    ConfirmDropMove,
+    ConfirmDropJump,
     StartRename,
     StartNewFile,
     StartNewDir,
@@ -72,6 +77,13 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
                 }
             }
             KeyCode::Char('P') => Action::ConfirmPermanentDelete,
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => Action::CancelModal,
+            _ => Action::None,
+        },
+        InputMode::ConfirmDrop(_) => match key.code {
+            KeyCode::Char('c' | 'C') | KeyCode::Enter => Action::ConfirmDropCopy,
+            KeyCode::Char('m' | 'M') => Action::ConfirmDropMove,
+            KeyCode::Char('g' | 'G') => Action::ConfirmDropJump,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Action::CancelModal,
             _ => Action::None,
         },
@@ -149,6 +161,8 @@ fn map_normal_key(key: KeyEvent) -> Action {
             KeyCode::Char('u') => Action::Move(-15),
             KeyCode::Char('r') => Action::Refresh,
             KeyCode::Char('f') => Action::StartFuzzyFind,
+            KeyCode::Char('g') => Action::DragOut,
+            KeyCode::Char('y') => Action::CopyFile,
             _ => Action::None,
         };
     }
@@ -232,6 +246,43 @@ mod tests {
                 &InputMode::Normal
             ),
             Action::Subshell
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                &InputMode::Normal
+            ),
+            Action::DragOut
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                &InputMode::Normal
+            ),
+            Action::CopyFile
+        );
+
+        let drop_mode = InputMode::ConfirmDrop(vec![]);
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                &drop_mode
+            ),
+            Action::ConfirmDropCopy
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+                &drop_mode
+            ),
+            Action::ConfirmDropMove
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+                &drop_mode
+            ),
+            Action::ConfirmDropJump
         );
     }
 }

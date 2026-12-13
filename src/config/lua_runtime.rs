@@ -10,8 +10,8 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, Table, Value};
 
 use crate::config::{
-    CliOverrides, Config, PreviewConfig, ThemeConfig, default_config_root, executable_on_path,
-    parse_color, parse_dir_size_mode, parse_sort_mode,
+    CliOverrides, Config, DragCommand, PreviewConfig, ThemeConfig, default_config_root,
+    executable_on_path, parse_color, parse_dir_size_mode, parse_drop_action, parse_sort_mode,
 };
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::Action;
@@ -363,6 +363,39 @@ impl LuaRuntime {
         }
         if let Value::Boolean(b) = fex.get::<Value>("trash")? {
             config.trash = b;
+        }
+        if let Value::String(s) = fex.get::<Value>("drop_action")? {
+            let raw = s.to_str()?;
+            if let Some(act) = parse_drop_action(&raw) {
+                config.drop_action = act;
+            } else {
+                self.startup_warnings
+                    .push(format!("unknown fex.drop_action value '{raw}'"));
+            }
+        }
+        match fex.get::<Value>("drag_cmd")? {
+            Value::String(s) => {
+                let prog = s.to_str()?.trim().to_string();
+                if !prog.is_empty() {
+                    config.drag_cmd = Some(DragCommand {
+                        program: prog,
+                        args: Vec::new(),
+                    });
+                }
+            }
+            Value::Table(tbl) => {
+                if let Ok(Value::String(cmd)) = tbl.get::<Value>("command") {
+                    let program = cmd.to_str()?.trim().to_string();
+                    if !program.is_empty() {
+                        let mut args = Vec::new();
+                        if let Ok(Value::Table(args_tbl)) = tbl.get::<Value>("args") {
+                            args.extend(args_tbl.sequence_values::<String>().flatten());
+                        }
+                        config.drag_cmd = Some(DragCommand { program, args });
+                    }
+                }
+            }
+            _ => {}
         }
         if let Value::Integer(n) = fex.get::<Value>("pane_ratio")? {
             config.pane_ratio = (n as u16).clamp(15, 85);
@@ -1027,6 +1060,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "filter" => Some(Action::StartFilter),
         "fuzzy_find" | "fuzzy" => Some(Action::StartFuzzyFind),
         "copy_path" => Some(Action::CopyPath),
+        "copy_file" => Some(Action::CopyFile),
+        "drag" | "drag_out" => Some(Action::DragOut),
         "subshell" | "shell" => Some(Action::Subshell),
         "toggle_video_playback" | "video_pause" => Some(Action::ToggleVideoPlayback),
         _ => None,
@@ -1408,5 +1443,36 @@ end)
             "missing real target dir: {dirs:?}"
         );
         assert!(dirs.contains(&canon_lua_dir), "missing lua dir: {dirs:?}");
+    }
+
+    #[test]
+    fn parses_drop_action_and_drag_cmd_settings() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r#"
+local fex = require("fex")
+fex.drop_action = "copy"
+fex.drag_cmd = { command = "ripdrag", args = { "-a", "-x" } }
+"#,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty());
+        assert_eq!(cfg.drop_action, crate::config::DropAction::Copy);
+        assert_eq!(
+            cfg.drag_cmd,
+            Some(DragCommand {
+                program: "ripdrag".to_string(),
+                args: vec!["-a".to_string(), "-x".to_string()],
+            })
+        );
     }
 }

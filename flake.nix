@@ -68,6 +68,7 @@
             rustToolchain
             pkgs.ffmpeg
             pkgs.poppler-utils
+            pkgs.ripdrag
           ];
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 
-use crate::config::executable_on_path;
+use crate::config::{DragCommand, executable_on_path};
+use crate::drop::paths_to_uri_list;
 
 #[derive(Debug, Clone)]
 pub enum Clipboard {
@@ -299,6 +300,86 @@ pub fn copy_to_system_clipboard(text: &str) -> Option<&'static str> {
 pub fn osc52_clipboard_sequence(text: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     format!("\x1b]52;c;{encoded}\x07")
+}
+
+/// Copies files to the OS clipboard as `text/uri-list` so `Ctrl-V` in browsers,
+/// Discord, Slack, and GUI apps attaches/pastes the actual file(s).
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<&'static str> {
+    if paths.is_empty() {
+        bail!("no files selected");
+    }
+    let uri_list = paths_to_uri_list(paths);
+
+    let mut candidates: Vec<(&'static str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && executable_on_path("wl-copy") {
+        candidates.push(("wl-copy", &["--type", "text/uri-list"]));
+    }
+    if std::env::var_os("DISPLAY").is_some() && executable_on_path("xclip") {
+        candidates.push(("xclip", &["-selection", "clipboard", "-t", "text/uri-list"]));
+    }
+
+    for (cmd, args) in candidates {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(uri_list.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(cmd);
+            }
+        }
+    }
+
+    bail!("no file-clipboard tool found (install wl-clipboard or xclip)")
+}
+
+/// Launches a floating Wayland/X11 drag-source helper (`ripdrag`, `dragon-drop`,
+/// `dragon`, `blobdrop`, or custom `fex.drag_cmd`) detached for grabbing files out
+/// of the terminal into browsers or other GUI apps.
+pub fn spawn_drag_source(paths: &[PathBuf], custom_cmd: Option<&DragCommand>) -> Result<String> {
+    if paths.is_empty() {
+        bail!("no files selected");
+    }
+
+    if let Some(custom) = custom_cmd {
+        Command::new(&custom.program)
+            .args(&custom.args)
+            .args(paths)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch '{}'", custom.program))?;
+        return Ok(custom.program.clone());
+    }
+
+    let defaults: &[(&str, &[&str])] = &[
+        ("ripdrag", &["-a", "-x"]),
+        ("dragon-drop", &["-a", "-x"]),
+        ("dragon", &["-a", "-x"]),
+        ("blobdrop", &["-x"]),
+    ];
+
+    for (prog, args) in defaults {
+        if executable_on_path(prog) {
+            Command::new(prog)
+                .args(*args)
+                .args(paths)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to launch '{prog}'"))?;
+            return Ok((*prog).to_string());
+        }
+    }
+
+    bail!("no drag helper found — install ripdrag/dragon-drop or use Ctrl-y to copy file")
 }
 
 fn validate_entry_name(name: &str) -> Result<&str> {

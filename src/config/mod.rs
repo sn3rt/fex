@@ -87,12 +87,27 @@ pub enum DirSizeMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    Ask,
+    Copy,
+    Move,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub show_hidden: bool,
     pub sort_mode: SortMode,
     pub dir_size: DirSizeMode,
     pub trash: bool,
+    pub drop_action: DropAction,
+    pub drag_cmd: Option<DragCommand>,
     pub pane_ratio: u16,
     pub editor: Option<String>,
     pub opener: Option<String>,
@@ -107,6 +122,8 @@ impl Default for Config {
             sort_mode: SortMode::Name,
             dir_size: DirSizeMode::Auto,
             trash: true,
+            drop_action: DropAction::Ask,
+            drag_cmd: None,
             pane_ratio: 45,
             editor: None,
             opener: None,
@@ -142,9 +159,20 @@ impl Config {
         self.pane_ratio = fresh.pane_ratio;
         self.trash = fresh.trash;
         self.dir_size = fresh.dir_size;
+        self.drop_action = fresh.drop_action;
+        self.drag_cmd = fresh.drag_cmd;
         self.editor = fresh.editor;
         self.opener = fresh.opener;
         self.preview = fresh.preview;
+    }
+}
+
+pub fn parse_drop_action(raw: &str) -> Option<DropAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" | "prompt" => Some(DropAction::Ask),
+        "copy" => Some(DropAction::Copy),
+        "move" => Some(DropAction::Move),
+        _ => None,
     }
 }
 
