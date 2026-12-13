@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -42,7 +42,7 @@ pub fn unpack_size(packed: u32) -> Size {
 
 pub fn spawn_video_player(
     picker: Picker,
-    preview_cfg: PreviewConfig,
+    preview_cfg: Arc<RwLock<PreviewConfig>>,
     render_size: Arc<AtomicU32>,
 ) -> (
     mpsc::UnboundedSender<VideoCommand>,
@@ -71,7 +71,7 @@ pub fn spawn_video_player(
                         continue;
                     }
                     let picker_clone = picker.clone();
-                    let cfg_clone = preview_cfg.clone();
+                    let cfg_clone = preview_cfg.read().map(|c| c.clone()).unwrap_or_default();
                     let size_clone = Arc::clone(&render_size);
                     let tx_clone = frame_tx.clone();
 
@@ -315,7 +315,11 @@ mod tests {
             video_fps: 10,
             ..Default::default()
         };
-        let (tx, mut rx) = spawn_video_player(Picker::halfblocks(), cfg, render_size);
+        let (tx, mut rx) = spawn_video_player(
+            Picker::halfblocks(),
+            Arc::new(RwLock::new(cfg)),
+            render_size,
+        );
         tx.send(VideoCommand::Start {
             generation: 7,
             path: video_path,

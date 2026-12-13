@@ -4,6 +4,7 @@ pub mod text;
 pub mod video_player;
 
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ratatui_image::picker::Picker;
@@ -95,7 +96,7 @@ pub struct PreviewResult {
 
 pub fn spawn_preview_worker(
     picker: Picker,
-    preview_cfg: PreviewConfig,
+    preview_cfg: Arc<RwLock<PreviewConfig>>,
 ) -> (
     mpsc::UnboundedSender<PreviewRequest>,
     mpsc::UnboundedReceiver<PreviewResult>,
@@ -117,7 +118,7 @@ pub fn spawn_preview_worker(
             }
 
             let picker_clone = picker.clone();
-            let cfg_clone = preview_cfg.clone();
+            let cfg_clone = preview_cfg.read().map(|c| c.clone()).unwrap_or_default();
             let res_tx_clone = res_tx.clone();
 
             active_task = Some(tokio::spawn(async move {

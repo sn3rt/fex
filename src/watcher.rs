@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -41,5 +42,109 @@ impl DirWatcher {
         if watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
             self.watched_dir = Some(dir.to_path_buf());
         }
+    }
+}
+
+/// Watches config directories (never individual files) so atomic `mv` replacements
+/// of `init.lua` or `lua/palette.lua` continue triggering reload notifications.
+pub struct ConfigWatcher {
+    watcher: Option<RecommendedWatcher>,
+    watched_dirs: HashSet<PathBuf>,
+}
+
+impl ConfigWatcher {
+    pub fn new(tx: mpsc::UnboundedSender<()>) -> Self {
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                let relevant = event.paths.is_empty()
+                    || event.paths.iter().any(|p| {
+                        p.extension().and_then(|e| e.to_str()) == Some("lua") || p.is_dir()
+                    });
+                if relevant {
+                    let _ = tx.send(());
+                }
+            }
+        })
+        .ok();
+
+        Self {
+            watcher,
+            watched_dirs: HashSet::new(),
+        }
+    }
+
+    pub fn sync_dirs(&mut self, dirs: &[PathBuf]) {
+        let Some(ref mut watcher) = self.watcher else {
+            return;
+        };
+
+        let desired: HashSet<PathBuf> = dirs.iter().filter(|d| d.is_dir()).cloned().collect();
+
+        let to_remove: Vec<PathBuf> = self
+            .watched_dirs
+            .iter()
+            .filter(|d| !desired.contains(*d))
+            .cloned()
+            .collect();
+        for dir in to_remove {
+            let _ = watcher.unwatch(&dir);
+            self.watched_dirs.remove(&dir);
+        }
+
+        for dir in desired {
+            if !self.watched_dirs.contains(&dir)
+                && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+            {
+                self.watched_dirs.insert(dir);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn config_watcher_survives_atomic_mv_replacement() {
+        let dir = TempDir::new().unwrap();
+        let lua_dir = dir.path().join("lua");
+        fs::create_dir_all(&lua_dir).unwrap();
+        let palette = lua_dir.join("palette.lua");
+        fs::write(&palette, "return { dir = '#111111' }\n").unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut cw = ConfigWatcher::new(tx);
+        cw.sync_dirs(&[dir.path().to_path_buf(), lua_dir.clone()]);
+
+        // First atomic mv replacement
+        let tmp1 = lua_dir.join("palette.lua.tmp");
+        fs::write(&tmp1, "return { dir = '#222222' }\n").unwrap();
+        fs::rename(&tmp1, &palette).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected watch event on first atomic mv")
+            .expect("watch channel closed");
+
+        // Drain any burst events before second mv
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while rx.try_recv().is_ok() {}
+
+        // Second atomic mv replacement — proves directory watch did NOT lose track
+        let tmp2 = lua_dir.join("palette.lua.tmp");
+        fs::write(&tmp2, "return { dir = '#333333' }\n").unwrap();
+        fs::rename(&tmp2, &palette).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected watch event on second atomic mv")
+            .expect("watch channel closed");
     }
 }

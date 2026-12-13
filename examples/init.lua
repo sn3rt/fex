@@ -29,9 +29,17 @@ fex.preview = {
   video_max_width = 360,
 }
 
+-- Theme colors (hot-reloaded automatically when init.lua or lua/palette.lua changes!)
+-- Optional: load a generated palette from ~/.config/fex/lua/palette.lua:
+--   local ok, p = pcall(require, "palette")
 fex.theme = {
+  bg = "none",               -- "none" for terminal default, or "#rrggbb"
+  fg = "#cdd6f4",
+  muted = "#6c7086",
+  accent = "#89dceb",
   border = "#505f73",
   header_bg = "#181c24",
+  modal_bg = "#16181e",
   selected_bg = "#2a3444",
   dir = "#89b4fa",
   symlink = "#89dceb",
@@ -39,7 +47,11 @@ fex.theme = {
   video = "#f5c2e7",
   audio = "#94e2d5",
   archive = "#f9e2af",
+  pdf = "#f38ba8",
   executable = "#a6e3a1",
+  error = "#f38ba8",
+  success = "#a6e3a1",
+  warning = "#f9e2af",
 }
 
 -- Keyed bindings (Rule 2: idempotent map; later assignment replaces earlier)

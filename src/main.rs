@@ -13,8 +13,8 @@ mod watcher;
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -43,9 +43,10 @@ use crate::preview::spawn_preview_worker;
 use crate::preview::video_player::{VideoCommand, spawn_video_player};
 use crate::prompt::PromptState;
 use crate::search::{FuzzyBatch, spawn_fuzzy_walk};
-use crate::watcher::DirWatcher;
+use crate::watcher::{ConfigWatcher, DirWatcher};
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
+const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -219,7 +220,7 @@ async fn main() -> Result<()> {
     // gracefully fall back to Unicode half-blocks if unsupported or unresponsive.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
 
-    let final_cwd = run_app(&mut terminal, start_dir, config, lua, picker).await;
+    let final_cwd = run_app(&mut terminal, start_dir, config, lua, cli_overrides, picker).await;
     restore_terminal(&mut terminal);
 
     let final_cwd = final_cwd?;
@@ -257,23 +258,29 @@ async fn run_app(
     start_dir: PathBuf,
     config: Config,
     lua: LuaRuntime,
+    cli_overrides: CliOverrides,
     picker: Picker,
 ) -> Result<PathBuf> {
-    let preview_cfg = config.preview.clone();
+    let preview_cfg = Arc::new(RwLock::new(config.preview.clone()));
     let mut app = App::new(start_dir, config)?;
-    let (preview_tx, mut preview_rx) = spawn_preview_worker(picker.clone(), preview_cfg.clone());
+    let (preview_tx, mut preview_rx) =
+        spawn_preview_worker(picker.clone(), Arc::clone(&preview_cfg));
     let (video_tx, mut video_rx) = spawn_video_player(
         picker,
-        preview_cfg,
-        std::sync::Arc::clone(&app.preview_render_size),
+        Arc::clone(&preview_cfg),
+        Arc::clone(&app.preview_render_size),
     );
     let (dir_size_tx, mut dir_size_rx) = spawn_dir_size_worker();
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
     let (fuzzy_tx, mut fuzzy_rx) = mpsc::unbounded_channel::<FuzzyBatch>();
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
+    let (cfg_watch_tx, mut cfg_watch_rx) = mpsc::unbounded_channel::<()>();
 
     let mut watcher = DirWatcher::new(watch_tx);
     watcher.watch(&app.cwd);
+
+    let mut config_watcher = ConfigWatcher::new(cfg_watch_tx);
+    config_watcher.sync_dirs(&lua.config_watch_dirs(&cli_overrides));
 
     let channels = Channels {
         preview_tx,
@@ -303,6 +310,7 @@ async fn run_app(
 
     let mut input = TerminalInput::spawn();
     let mut watch_deadline: Option<Instant> = None;
+    let mut cfg_watch_deadline: Option<Instant> = None;
 
     loop {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
@@ -314,6 +322,13 @@ async fn run_app(
 
         let watch_sleep = async {
             match watch_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        let cfg_watch_sleep = async {
+            match cfg_watch_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
@@ -421,6 +436,39 @@ async fn run_app(
                     }
                     let _ = channels.video_tx.send(app.video_command_for_selection());
                     let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
+                }
+            }
+            Some(()) = cfg_watch_rx.recv() => {
+                while cfg_watch_rx.try_recv().is_ok() {}
+                cfg_watch_deadline = Some(Instant::now() + CONFIG_WATCH_DEBOUNCE);
+            }
+            _ = cfg_watch_sleep => {
+                cfg_watch_deadline = None;
+                match LuaRuntime::reload_safe_settings(&cli_overrides) {
+                    Ok((fresh_cfg, warnings, watch_dirs)) => {
+                        let preview_changed = app.config.preview.syntax_theme
+                            != fresh_cfg.preview.syntax_theme
+                            || app.config.preview.max_lines != fresh_cfg.preview.max_lines
+                            || app.config.preview.max_bytes != fresh_cfg.preview.max_bytes;
+
+                        app.config.apply_safe_reload(fresh_cfg);
+                        if let Ok(mut guard) = preview_cfg.write() {
+                            *guard = app.config.preview.clone();
+                        }
+                        config_watcher.sync_dirs(&watch_dirs);
+
+                        if preview_changed && let Some(req) = app.make_preview_request() {
+                            let _ = channels.preview_tx.send(req);
+                        }
+                        if let Some(warn) = warnings.first() {
+                            app.set_error(format!("Config warning: {warn}"));
+                        } else {
+                            app.set_info("Theme/config reloaded");
+                        }
+                    }
+                    Err(err) => {
+                        app.set_error(format!("Config reload failed: {err}"));
+                    }
                 }
             }
             Some(task_res) = op_rx.recv() => {

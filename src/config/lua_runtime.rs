@@ -88,6 +88,45 @@ impl LuaRuntime {
         Ok((runtime, config))
     }
 
+    /// Evaluates the Lua config in a fresh, isolated VM so `require("palette")` and
+    /// other modules always load the latest files from disk, returning only the parsed
+    /// `Config`, non-fatal warnings, and updated watch directories. The live session's
+    /// registered keys, openers, and `on.*` hooks are never touched or re-registered.
+    pub fn reload_safe_settings(cli: &CliOverrides) -> Result<(Config, Vec<String>, Vec<PathBuf>)> {
+        let (temp_runtime, config) = Self::load(cli)?;
+        let watch_dirs = temp_runtime.config_watch_dirs(cli);
+        let warnings = temp_runtime.startup_warnings;
+        Ok((config, warnings, watch_dirs))
+    }
+
+    /// Computes the real parent directories to watch for config/palette hot-reload.
+    /// Always returns directories (never individual files) and follows symlinks on
+    /// config files/directories so atomic `mv` replacements at the real target location
+    /// keep firing events.
+    pub fn config_watch_dirs(&self, cli: &CliOverrides) -> Vec<PathBuf> {
+        if cli.clean {
+            return Vec::new();
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+
+        if let Some(user_root) = resolve_user_root(cli) {
+            collect_real_watch_dirs(&user_root, &mut dirs);
+        }
+        if let Some(ref explicit) = cli.config_path {
+            collect_file_real_parent(explicit, &mut dirs);
+        }
+        if let Ok(rtp) = self.current_runtimepath() {
+            for root in rtp {
+                // Watch user-writable runtimepath roots (skip system /etc/xdg/fex if absent).
+                if root.is_dir() {
+                    collect_real_watch_dirs(&root, &mut dirs);
+                }
+            }
+        }
+
+        dirs
+    }
+
     fn init_fex_module(&self, user_root: Option<&Path>) -> Result<()> {
         let fex = self.lua.create_table()?;
         let keys = self.lua.create_table()?;
@@ -688,9 +727,24 @@ fn read_theme_config(
     theme: &mut ThemeConfig,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
-    let fields: [(&str, &mut ratatui::style::Color); 10] = [
+    if let Value::String(s) = tbl.get::<Value>("bg")? {
+        let raw = s.to_str()?;
+        if raw.trim().eq_ignore_ascii_case("none") || raw.trim().eq_ignore_ascii_case("reset") {
+            theme.bg = None;
+        } else if let Some(color) = parse_color(&raw) {
+            theme.bg = Some(color);
+        } else {
+            warnings.push(format!("invalid fex.theme.bg color '{raw}'"));
+        }
+    }
+
+    let fields: [(&str, &mut ratatui::style::Color); 18] = [
+        ("fg", &mut theme.fg),
+        ("muted", &mut theme.muted),
+        ("accent", &mut theme.accent),
         ("border", &mut theme.border),
         ("header_bg", &mut theme.header_bg),
+        ("modal_bg", &mut theme.modal_bg),
         ("selected_bg", &mut theme.selected_bg),
         ("dir", &mut theme.dir),
         ("symlink", &mut theme.symlink),
@@ -698,7 +752,11 @@ fn read_theme_config(
         ("video", &mut theme.video),
         ("audio", &mut theme.audio),
         ("archive", &mut theme.archive),
+        ("pdf", &mut theme.pdf),
         ("executable", &mut theme.executable),
+        ("error", &mut theme.error),
+        ("success", &mut theme.success),
+        ("warning", &mut theme.warning),
     ];
 
     for (name, slot) in fields {
@@ -712,6 +770,76 @@ fn read_theme_config(
         }
     }
     Ok(())
+}
+
+fn collect_real_watch_dirs(root: &Path, out: &mut Vec<PathBuf>) {
+    if !root.exists() {
+        return;
+    }
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if canon_root.is_dir() {
+        push_unique(out, canon_root.clone());
+    }
+
+    // Watch init.lua's real parent directory if init.lua is a symlink elsewhere.
+    collect_file_real_parent(&root.join("init.lua"), out);
+
+    // Watch lua/ (and any symlinked *.lua files inside it, e.g. lua/palette.lua -> ...).
+    let lua_dir = root.join("lua");
+    if lua_dir.exists() {
+        let canon_lua = fs::canonicalize(&lua_dir).unwrap_or_else(|_| lua_dir.clone());
+        if canon_lua.is_dir() {
+            push_unique(out, canon_lua.clone());
+            collect_lua_symlink_parents(&canon_lua, out);
+        }
+        if canon_lua != lua_dir && lua_dir.is_dir() {
+            collect_lua_symlink_parents(&lua_dir, out);
+        }
+    }
+}
+
+fn collect_lua_symlink_parents(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            push_unique(out, canon);
+            collect_lua_symlink_parents(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
+            collect_file_real_parent(&path, out);
+        }
+    }
+}
+
+fn collect_file_real_parent(path: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let resolved = if meta.file_type().is_symlink() {
+        fs::canonicalize(path).unwrap_or_else(|_| {
+            // Even if target does not exist yet (mid-mv), resolve symlink target parent.
+            fs::read_link(path)
+                .map(|target| {
+                    if target.is_absolute() {
+                        target
+                    } else {
+                        path.parent().unwrap_or(Path::new(".")).join(target)
+                    }
+                })
+                .unwrap_or_else(|_| path.to_path_buf())
+        })
+    } else {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Some(parent) = resolved.parent() {
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if canon_parent.is_dir() {
+            push_unique(out, canon_parent);
+        }
+    }
 }
 
 fn resolve_user_root(cli: &CliOverrides) -> Option<PathBuf> {
@@ -1174,5 +1302,111 @@ fex.openers["pdf"] = { command = "zathura", args = { "--fork" }, terminal = fals
         assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
         assert_eq!(cfg.pane_ratio, 45);
         assert_eq!(cfg.preview.max_lines, 300);
+    }
+
+    #[test]
+    fn hot_reload_re_reads_mv_palette_without_reregistering_live_hooks() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let lua_dir = root.join("lua");
+        fs::create_dir_all(&lua_dir).unwrap();
+
+        let palette = lua_dir.join("palette.lua");
+        fs::write(
+            &palette,
+            "return { dir = '#112233', accent = '#445566', bg = '#010203' }\n",
+        )
+        .unwrap();
+
+        let init = root.join("init.lua");
+        fs::write(
+            &init,
+            r#"
+local fex = require("fex")
+local ok, p = pcall(require, "palette")
+if ok then
+  fex.theme = {
+    bg = p.bg,
+    dir = p.dir,
+    accent = p.accent,
+  }
+end
+fex.show_hidden = false
+fex.keys["f6"] = "refresh"
+fex.on.cd(function(ev)
+  fex.notify("cd:" .. ev.cwd)
+end)
+"#,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+
+        let (live_rt, mut cfg) = LuaRuntime::load(&cli).unwrap();
+        assert_eq!(cfg.theme.dir, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(cfg.theme.accent, Color::Rgb(0x44, 0x55, 0x66));
+        assert_eq!(cfg.theme.bg, Some(Color::Rgb(0x01, 0x02, 0x03)));
+
+        // Simulate user toggling show_hidden mid-session.
+        cfg.show_hidden = true;
+
+        // Atomically replace palette.lua via mv, as theme switchers do.
+        let tmp = lua_dir.join("palette.lua.tmp");
+        fs::write(
+            &tmp,
+            "return { dir = '#aabbcc', accent = '#ddeeff', bg = 'none' }\n",
+        )
+        .unwrap();
+        fs::rename(&tmp, &palette).unwrap();
+
+        let (fresh_cfg, warnings, _) = LuaRuntime::reload_safe_settings(&cli).unwrap();
+        assert!(warnings.is_empty());
+        cfg.apply_safe_reload(fresh_cfg);
+
+        // Theme updated from new palette, while in-session show_hidden stayed true.
+        assert_eq!(cfg.theme.dir, Color::Rgb(0xaa, 0xbb, 0xcc));
+        assert_eq!(cfg.theme.accent, Color::Rgb(0xdd, 0xee, 0xff));
+        assert_eq!(cfg.theme.bg, None);
+        assert!(cfg.show_hidden);
+
+        // Live runtime hooks were NOT duplicated or re-registered.
+        let errs = live_rt.dispatch_cd(Path::new("/tmp"), Path::new("/"));
+        assert!(errs.is_empty());
+        assert_eq!(live_rt.drain_commands().len(), 1);
+    }
+
+    #[test]
+    fn watch_dirs_follow_symlinked_palette_to_real_parent_dir() {
+        let config_dir = TempDir::new().unwrap();
+        let theme_dir = TempDir::new().unwrap();
+        let lua_dir = config_dir.path().join("lua");
+        fs::create_dir_all(&lua_dir).unwrap();
+
+        let real_palette = theme_dir.path().join("palette.lua");
+        fs::write(&real_palette, "return { dir = '#123456' }\n").unwrap();
+        std::os::unix::fs::symlink(&real_palette, lua_dir.join("palette.lua")).unwrap();
+
+        let init = config_dir.path().join("init.lua");
+        fs::write(&init, "local fex = require('fex')\n").unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, _) = LuaRuntime::load(&cli).unwrap();
+        let dirs = rt.config_watch_dirs(&cli);
+
+        let canon_theme_dir = fs::canonicalize(theme_dir.path()).unwrap();
+        let canon_lua_dir = fs::canonicalize(&lua_dir).unwrap();
+        assert!(
+            dirs.contains(&canon_theme_dir),
+            "missing real target dir: {dirs:?}"
+        );
+        assert!(dirs.contains(&canon_lua_dir), "missing lua dir: {dirs:?}");
     }
 }

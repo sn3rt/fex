@@ -19,6 +19,11 @@ use crate::preview::video_player::pack_size;
 use crate::prompt::PromptState;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    if let Some(bg) = app.config.theme.bg {
+        let bg_block = Block::default().style(Style::default().bg(bg).fg(app.config.theme.fg));
+        frame.render_widget(bg_block, frame.area());
+    }
+
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -50,20 +55,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             prompt,
             app.entries.len(),
             app.all_entries.len(),
+            &app.config.theme,
         );
     } else {
         render_status_bar(frame, root[2], app);
     }
 
+    let theme = app.config.theme.clone();
     match &app.mode {
         InputMode::Normal | InputMode::Filter(_) => {}
         InputMode::ConfirmDelete {
             targets,
             allow_trash,
-        } => render_confirm_delete(frame, targets, *allow_trash),
-        InputMode::Prompt { kind, prompt } => render_prompt(frame, kind.title(), prompt),
-        InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state),
-        InputMode::Help => render_help_modal(frame),
+        } => render_confirm_delete(frame, targets, *allow_trash, &theme),
+        InputMode::Prompt { kind, prompt } => render_prompt(frame, kind.title(), prompt, &theme),
+        InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state, &theme),
+        InputMode::Help => render_help_modal(frame, &theme),
     }
 }
 
@@ -102,13 +109,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     if app.show_hidden {
         right_parts.push(Span::styled(
             " [hidden]",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(app.config.theme.muted),
         ));
     }
 
     right_parts.push(Span::styled(
         format!(" [sort: {}] ", app.sort_mode.label()),
-        Style::default().fg(Color::Cyan),
+        Style::default().fg(app.config.theme.accent),
     ));
 
     let right_width: usize = right_parts.iter().map(|s| s.content.width()).sum();
@@ -121,7 +128,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             trimmed_cwd,
             Style::default()
-                .fg(Color::Cyan)
+                .fg(app.config.theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" ".repeat(pad)),
@@ -185,9 +192,9 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App) {
             let (glyph, name_style) = entry_style(entry, &app.config.theme);
             let size_label = entry.display_size();
             let size_style = if entry.dir_size.is_some_and(|d| d.partial) {
-                Style::default().fg(Color::Yellow)
+                Style::default().fg(app.config.theme.warning)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(app.config.theme.muted)
             };
 
             let display_name = if entry.is_symlink {
@@ -592,6 +599,7 @@ fn render_filter_bar(
     prompt: &PromptState,
     shown: usize,
     total: usize,
+    theme: &ThemeConfig,
 ) {
     let (before, after) = prompt.split_at_cursor();
     let right = format!("{shown}/{total}  [Enter] Keep  [Esc] Clear ");
@@ -602,17 +610,17 @@ fn render_filter_bar(
         Span::styled(
             " / ",
             Style::default()
-                .fg(Color::LightMagenta)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(before.to_string(), Style::default().fg(Color::White)),
-        Span::styled("▏", Style::default().fg(Color::Cyan)),
-        Span::styled(after.to_string(), Style::default().fg(Color::White)),
+        Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("▏", Style::default().fg(theme.accent)),
+        Span::styled(after.to_string(), Style::default().fg(theme.fg)),
         Span::raw(" ".repeat(pad)),
-        Span::styled(right, Style::default().fg(Color::DarkGray)),
+        Span::styled(right, Style::default().fg(theme.muted)),
     ]);
 
-    let bar = Paragraph::new(line).style(Style::default().bg(Color::Rgb(28, 30, 42)));
+    let bar = Paragraph::new(line).style(Style::default().bg(theme.header_bg));
     frame.render_widget(bar, area);
 }
 
@@ -621,14 +629,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             " Working...",
             Style::default()
-                .fg(Color::Yellow)
+                .fg(app.config.theme.warning)
                 .add_modifier(Modifier::BOLD),
         )
     } else if let Some(ref status) = app.status {
         let color = if status.is_error {
-            Color::LightRed
+            app.config.theme.error
         } else {
-            Color::LightGreen
+            app.config.theme.success
         };
         Span::styled(format!(" {}", status.text), Style::default().fg(color))
     } else if let Some(entry) = app.selected_entry() {
@@ -637,10 +645,10 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         let size = entry.display_size();
         Span::styled(
             format!(" {perms}  {size}  {mtime}"),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(app.config.theme.fg),
         )
     } else {
-        Span::styled(" Empty", Style::default().fg(Color::DarkGray))
+        Span::styled(" Empty", Style::default().fg(app.config.theme.muted))
     };
 
     let idx_part = match app.selected_index() {
@@ -660,14 +668,19 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let line = Line::from(vec![
         left_span,
         Span::raw(" ".repeat(pad)),
-        Span::styled(right_text, Style::default().fg(Color::DarkGray)),
+        Span::styled(right_text, Style::default().fg(app.config.theme.muted)),
     ]);
 
     let bar = Paragraph::new(line).style(Style::default().bg(app.config.theme.header_bg));
     frame.render_widget(bar, area);
 }
 
-fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allow_trash: bool) {
+fn render_confirm_delete(
+    frame: &mut Frame,
+    targets: &[std::path::PathBuf],
+    allow_trash: bool,
+    theme: &ThemeConfig,
+) {
     let area = centered_rect(62, 44, frame.area());
     frame.render_widget(Clear, area);
 
@@ -677,9 +690,9 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allo
         format!(" Permanently delete {} item(s)?", targets.len())
     };
     let heading_color = if allow_trash {
-        Color::Yellow
+        theme.warning
     } else {
-        Color::LightRed
+        theme.error
     };
 
     let mut lines = vec![
@@ -709,18 +722,18 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allo
             Span::styled(
                 " [y/Enter] ",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("Trash   "),
             Span::styled(
                 "[P] ",
                 Style::default()
-                    .fg(Color::LightRed)
+                    .fg(theme.error)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("Permanent   "),
-            Span::styled("[n/Esc] ", Style::default().fg(Color::Cyan)),
+            Span::styled("[n/Esc] ", Style::default().fg(theme.accent)),
             Span::raw("Cancel"),
         ]));
     } else {
@@ -728,11 +741,11 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allo
             Span::styled(
                 " [y/Enter] ",
                 Style::default()
-                    .fg(Color::LightRed)
+                    .fg(theme.error)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("Delete   "),
-            Span::styled("[n/Esc] ", Style::default().fg(Color::Cyan)),
+            Span::styled("[n/Esc] ", Style::default().fg(theme.accent)),
             Span::raw("Cancel"),
         ]));
     }
@@ -746,7 +759,7 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allo
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(heading_color))
-        .style(Style::default().bg(Color::Rgb(22, 24, 30)));
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -756,7 +769,7 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[std::path::PathBuf], allo
     );
 }
 
-fn render_prompt(frame: &mut Frame, title: &str, prompt: &PromptState) {
+fn render_prompt(frame: &mut Frame, title: &str, prompt: &PromptState, theme: &ThemeConfig) {
     let area = centered_rect(58, 22, frame.area());
     frame.render_widget(Clear, area);
 
@@ -765,14 +778,14 @@ fn render_prompt(frame: &mut Frame, title: &str, prompt: &PromptState) {
         Line::from(""),
         Line::from(vec![
             Span::raw(" > "),
-            Span::styled(before.to_string(), Style::default().fg(Color::White)),
-            Span::styled("▏", Style::default().fg(Color::Cyan)),
-            Span::styled(after.to_string(), Style::default().fg(Color::White)),
+            Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+            Span::styled("▏", Style::default().fg(theme.accent)),
+            Span::styled(after.to_string(), Style::default().fg(theme.fg)),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             " [Enter] Confirm   [Esc] Cancel   [Ctrl-u/w] Clear",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.muted),
         )),
     ];
 
@@ -780,13 +793,13 @@ fn render_prompt(frame: &mut Frame, title: &str, prompt: &PromptState) {
         .title(format!(" {title} "))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Rgb(22, 24, 30)));
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
+fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState, theme: &ThemeConfig) {
     let area = centered_rect(76, 74, frame.area());
     frame.render_widget(Clear, area);
 
@@ -800,8 +813,8 @@ fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Rgb(20, 22, 28)));
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
 
     let inner = outer_block.inner(area);
     frame.render_widget(outer_block, area);
@@ -824,12 +837,12 @@ fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
         Span::styled(
             " > ",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(before.to_string(), Style::default().fg(Color::White)),
-        Span::styled("▏", Style::default().fg(Color::Cyan)),
-        Span::styled(after.to_string(), Style::default().fg(Color::White)),
+        Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("▏", Style::default().fg(theme.accent)),
+        Span::styled(after.to_string(), Style::default().fg(theme.fg)),
     ]));
     frame.render_widget(query_line, chunks[0]);
 
@@ -841,7 +854,7 @@ fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
             " No matches"
         };
         frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
             chunks[1],
         );
     } else {
@@ -855,15 +868,11 @@ fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
             .take(list_height)
             .map(|(idx, m)| {
                 let is_sel = idx == state.selected;
-                let base_color = if m.is_dir {
-                    Color::LightBlue
-                } else {
-                    Color::White
-                };
+                let base_color = if m.is_dir { theme.dir } else { theme.fg };
                 let style = if is_sel {
                     Style::default()
                         .fg(base_color)
-                        .bg(Color::Rgb(42, 52, 68))
+                        .bg(theme.selected_bg)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(base_color)
@@ -880,12 +889,12 @@ fn render_fuzzy_modal(frame: &mut Frame, state: &FuzzyState) {
 
     let footer = Paragraph::new(Span::styled(
         " [Enter] Jump   [Up/Down/Ctrl-j/k] Select   [Esc] Close",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.muted),
     ));
     frame.render_widget(footer, chunks[2]);
 }
 
-fn render_help_modal(frame: &mut Frame) {
+fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig) {
     let area = centered_rect(72, 82, frame.area());
     frame.render_widget(Clear, area);
 
@@ -921,7 +930,7 @@ fn render_help_modal(frame: &mut Frame) {
                 Span::styled(
                     format!(" {keys:<22}"),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(desc),
@@ -932,15 +941,15 @@ fn render_help_modal(frame: &mut Frame) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         " Press Esc, ?, or q to close",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.muted),
     )));
 
     let block = Block::default()
         .title(" fex Keybindings ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Rgb(22, 24, 30)));
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -958,13 +967,13 @@ fn entry_style(entry: &FileEntry, theme: &ThemeConfig) -> (&'static str, Style) 
         FileKind::Video => ("▶ ", Style::default().fg(theme.video)),
         FileKind::Audio => ("♪ ", Style::default().fg(theme.audio)),
         FileKind::Archive => ("# ", Style::default().fg(theme.archive)),
-        FileKind::Pdf => ("▤ ", Style::default().fg(Color::LightRed)),
-        FileKind::Binary => ("· ", Style::default().fg(Color::Gray)),
+        FileKind::Pdf => ("▤ ", Style::default().fg(theme.pdf)),
+        FileKind::Binary => ("· ", Style::default().fg(theme.muted)),
         FileKind::Text => {
             if entry.is_executable() {
                 ("* ", Style::default().fg(theme.executable))
             } else {
-                ("  ", Style::default().fg(Color::White))
+                ("  ", Style::default().fg(theme.fg))
             }
         }
     }

@@ -33,8 +33,13 @@ impl Default for PreviewConfig {
 
 #[derive(Debug, Clone)]
 pub struct ThemeConfig {
+    pub bg: Option<Color>,
+    pub fg: Color,
+    pub muted: Color,
+    pub accent: Color,
     pub border: Color,
     pub header_bg: Color,
+    pub modal_bg: Color,
     pub selected_bg: Color,
     pub dir: Color,
     pub symlink: Color,
@@ -42,14 +47,23 @@ pub struct ThemeConfig {
     pub video: Color,
     pub audio: Color,
     pub archive: Color,
+    pub pdf: Color,
     pub executable: Color,
+    pub error: Color,
+    pub success: Color,
+    pub warning: Color,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
+            bg: None,
+            fg: Color::White,
+            muted: Color::DarkGray,
+            accent: Color::Cyan,
             border: Color::Rgb(80, 95, 115),
             header_bg: Color::Rgb(24, 28, 36),
+            modal_bg: Color::Rgb(22, 24, 30),
             selected_bg: Color::Rgb(42, 52, 68),
             dir: Color::LightBlue,
             symlink: Color::Cyan,
@@ -57,7 +71,11 @@ impl Default for ThemeConfig {
             video: Color::LightMagenta,
             audio: Color::LightCyan,
             archive: Color::Yellow,
+            pdf: Color::LightRed,
             executable: Color::LightGreen,
+            error: Color::LightRed,
+            success: Color::LightGreen,
+            warning: Color::Yellow,
         }
     }
 }
@@ -115,6 +133,18 @@ impl Config {
         if let Some(sort_mode) = cli.sort_mode {
             self.sort_mode = sort_mode;
         }
+    }
+
+    /// Swaps only theme and safe runtime settings on hot-reload without disturbing
+    /// in-session user toggles (`show_hidden`, `sort_mode`) or registered keys/hooks.
+    pub fn apply_safe_reload(&mut self, fresh: Config) {
+        self.theme = fresh.theme;
+        self.pane_ratio = fresh.pane_ratio;
+        self.trash = fresh.trash;
+        self.dir_size = fresh.dir_size;
+        self.editor = fresh.editor;
+        self.opener = fresh.opener;
+        self.preview = fresh.preview;
     }
 }
 

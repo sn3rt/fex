@@ -15,7 +15,7 @@ A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`)
   - **Archives**: pure-Rust listing for `.zip`, `.tar`, and `.tar.gz`/`.tgz` (plus `tar -tf` fallback for `.xz`/`.zst`/`.bz2`).
 - **Async recursive directory sizes**: capped background calculation (same-filesystem, hardlink-deduplicated, cached per `(path, mtime)`), plus `D` for a full uncapped scan.
 - **Safe file operations**: FreeDesktop Trash by default (with permanent delete option), recursive copy/move with non-clobbering conflict names, single-item & `$EDITOR` bulk rename, copy path (`Y`), subshell (`$`), and `--cwd-file` shell `cd`-on-exit support.
-- **Lua 5.4 configuration & plugins**: vendored Lua 5.4 with registration-style `init.lua` and Neovim-style `runtimepath` (`plugin/`, `lua/`, `pack/*/start/*`, `after/`).
+- **Lua 5.4 configuration & plugins**: vendored Lua 5.4 with registration-style `init.lua`, automatic theme/palette hot-reloading (`~/.config/fex` + `lua/palette.lua`, surviving atomic `mv` swaps without re-registering keys or hooks), and Neovim-style `runtimepath` (`plugin/`, `lua/`, `pack/*/start/*`, `after/`).
 
 ## Installation
 
