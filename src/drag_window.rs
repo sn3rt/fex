@@ -11,7 +11,9 @@ use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::config::ThemeConfig;
@@ -634,6 +636,7 @@ struct DragApp {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
 
     active_drag: Option<ActiveDrag>,
+    last_data_offer: Option<wl_data_offer::WlDataOffer>,
 }
 
 impl DragApp {
@@ -662,7 +665,11 @@ impl DragApp {
         pool.destroy();
 
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, canvas.width as i32, canvas.height as i32);
+        if surface.version() >= 4 {
+            surface.damage_buffer(0, 0, canvas.width as i32, canvas.height as i32);
+        } else {
+            surface.damage(0, 0, canvas.width as i32, canvas.height as i32);
+        }
         surface.commit();
         Ok(())
     }
@@ -777,6 +784,7 @@ pub fn run_drag_window(paths: Vec<PathBuf>, theme: &ThemeConfig, keep_open: bool
         xdg_surface: None,
         toplevel: None,
         active_drag: None,
+        last_data_offer: None,
     };
 
     // Roundtrip 1: bind globals. Roundtrip 2: receive seat capabilities & data device.
@@ -1123,14 +1131,31 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for DragApp {
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for DragApp {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_data_device::WlDataDevice,
-        _: wl_data_device::Event,
+        event: wl_data_device::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                if let Some(old) = state.last_data_offer.replace(id) {
+                    old.destroy();
+                }
+            }
+            wl_data_device::Event::Selection { id: None } => {
+                if let Some(old) = state.last_data_offer.take() {
+                    old.destroy();
+                }
+            }
+            _ => {}
+        }
     }
+
+    event_created_child!(DragApp, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
 }
 
 delegate_noop!(DragApp: ignore wl_compositor::WlCompositor);
@@ -1227,5 +1252,17 @@ mod tests {
 
         let png = payload_for_mime(&paths, "image/png").unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn data_device_handles_data_offer_child_creation() {
+        let (client_sock, _server_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let queue = conn.new_event_queue::<DragApp>();
+        let qh = queue.handle();
+        let _data = <DragApp as Dispatch<wl_data_device::WlDataDevice, ()>>::event_created_child(
+            wl_data_device::EVT_DATA_OFFER_OPCODE,
+            &qh,
+        );
     }
 }
