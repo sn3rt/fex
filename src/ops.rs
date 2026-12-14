@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use image::ImageFormat;
 
-use crate::config::{DragCommand, executable_on_path};
+use crate::config::{CliOverrides, DragCommand, executable_on_path};
 use crate::drop::paths_to_uri_list;
 use crate::fs_entry::FileKind;
 
@@ -304,7 +304,7 @@ pub fn osc52_clipboard_sequence(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
-fn encode_image_as_png(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn encode_image_as_png(path: &Path) -> Result<Vec<u8>> {
     if path
         .extension()
         .and_then(|e| e.to_str())
@@ -388,10 +388,16 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<String> {
     Ok(format!("text/uri-list via {via}"))
 }
 
-/// Launches a floating Wayland/X11 drag-source helper (`ripdrag`, `dragon-drop`,
-/// `dragon`, `blobdrop`, or custom `fex.drag_cmd`) detached for grabbing files out
-/// of the terminal into browsers or other GUI apps.
-pub fn spawn_drag_source(paths: &[PathBuf], custom_cmd: Option<&DragCommand>) -> Result<String> {
+/// Launches a floating drag-source popup detached for grabbing files out of the
+/// terminal into browsers or other GUI apps:
+/// 1. Custom `fex.drag_cmd` if explicitly configured in Lua.
+/// 2. Built-in pure-Rust Wayland popup (`fex --drag`) when `WAYLAND_DISPLAY` is set.
+/// 3. External fallback (`ripdrag`, `dragon-drop`, `dragon`, `blobdrop`) on X11.
+pub fn spawn_drag_source(
+    paths: &[PathBuf],
+    custom_cmd: Option<&DragCommand>,
+    cli: &CliOverrides,
+) -> Result<String> {
     if paths.is_empty() {
         bail!("no files selected");
     }
@@ -406,6 +412,29 @@ pub fn spawn_drag_source(paths: &[PathBuf], custom_cmd: Option<&DragCommand>) ->
             .spawn()
             .with_context(|| format!("failed to launch '{}'", custom.program))?;
         return Ok(custom.program.clone());
+    }
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--drag");
+        if let Some(ref cfg_path) = cli.config_path {
+            cmd.arg("--config").arg(cfg_path);
+        }
+        if cli.clean {
+            cmd.arg("--clean");
+        }
+        if cli.noplugin {
+            cmd.arg("--noplugin");
+        }
+        cmd.args(paths)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch '{} --drag'", exe.display()))?;
+        return Ok("fex-drag".to_string());
     }
 
     let defaults: &[(&str, &[&str])] = &[
@@ -429,7 +458,7 @@ pub fn spawn_drag_source(paths: &[PathBuf], custom_cmd: Option<&DragCommand>) ->
         }
     }
 
-    bail!("no drag helper found — install ripdrag/dragon-drop or use Ctrl-y to copy file")
+    bail!("no drag backend available (requires Wayland, fex.drag_cmd, or ripdrag/dragon-drop)")
 }
 
 fn validate_entry_name(name: &str) -> Result<&str> {

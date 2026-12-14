@@ -53,7 +53,7 @@
 
           postInstall = ''
             wrapProgram $out/bin/fex \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils pkgs.ripdrag ]}
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils ]}
           '';
 
           meta = with pkgs.lib; {
@@ -68,7 +68,6 @@
             rustToolchain
             pkgs.ffmpeg
             pkgs.poppler-utils
-            pkgs.ripdrag
           ];
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

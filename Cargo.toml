@@ -19,6 +19,7 @@ ignore = "0.4"
 image = "0.25"
 mlua = { version = "0.12", features = ["lua54", "vendored", "anyhow"] }
 notify = "8"
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "bold", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
 nucleo-matcher = "0.3"
 ratatui = "0.30"
 ratatui-image = { version = "12", default-features = false, features = ["crossterm", "image-defaults"] }
@@ -26,10 +27,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 tar = "0.4"
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "time", "fs", "io-util"] }
 trash = "5"
 unicode-width = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
-
-[dev-dependencies]
-tempfile = "3"

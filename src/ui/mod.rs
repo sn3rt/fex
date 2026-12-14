@@ -988,7 +988,7 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig) {
         ("y / x / p", "Copy (yank) / cut / paste"),
         ("Y", "Copy selected or marked path(s) to clipboard"),
         ("Ctrl-y", "Copy file(s) to OS clipboard (text/uri-list)"),
-        ("Ctrl-g", "Drag file(s) out via ripdrag / dragon / blobdrop"),
+        ("Ctrl-g", "Open themed Wayland drag-out popup (fex --drag)"),
         ("r", "Rename (or bulk rename in $EDITOR when marked)"),
         ("a / A", "Create new file / directory"),
         ("d / Delete", "Trash or delete selected / marked items"),

@@ -14,7 +14,7 @@ A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`)
   - **PDFs**: cached page-1 image preview via `pdftoppm` (or `pdftotext` fallback).
   - **Archives**: pure-Rust listing for `.zip`, `.tar`, and `.tar.gz`/`.tgz` (plus `tar -tf` fallback for `.xz`/`.zst`/`.bz2`).
 - **Async recursive directory sizes**: capped background calculation (same-filesystem, hardlink-deduplicated, cached per `(path, mtime)`), plus `D` for a full uncapped scan.
-- **Safe file operations & drag-and-drop**: FreeDesktop Trash by default (with permanent delete option), recursive copy/move with non-clobbering conflict names, single-item & `$EDITOR` bulk rename, copy path (`Y`), copy file as `text/uri-list` (`Ctrl-y`), drag-out (`Ctrl-g` via `ripdrag`/`dragon`/`blobdrop`), drop-into-terminal Copy/Move/Jump modal, subshell (`$`), and `--cwd-file` shell `cd`-on-exit support.
+- **Safe file operations & drag-and-drop**: FreeDesktop Trash by default (with permanent delete option), recursive copy/move with non-clobbering conflict names, single-item & `$EDITOR` bulk rename, copy path (`Y`), copy file/image to clipboard (`Ctrl-y`), built-in pure-Rust Wayland drag-out popup (`Ctrl-g` / `fex --drag`, styled directly from `fex.theme` / `lua/palette.lua` with image thumbnails), drop-into-terminal Copy/Move/Jump modal, subshell (`$`), and `--cwd-file` shell `cd`-on-exit support.
 - **Lua 5.4 configuration & plugins**: vendored Lua 5.4 with registration-style `init.lua`, automatic theme/palette hot-reloading (`~/.config/fex` + `lua/palette.lua`, surviving atomic `mv` swaps without re-registering keys or hooks), and Neovim-style `runtimepath` (`plugin/`, `lua/`, `pack/*/start/*`, `after/`).
 
 ## Installation
@@ -35,8 +35,8 @@ Everything works out of the box with zero external tools (TUI, text highlighting
 
 - **`ffmpeg`** (`ffmpeg` + `ffprobe`): video keyframe thumbnails, video metadata, audio tags & cover art.
 - **`poppler-utils`** (`pdftoppm` + `pdfinfo` + `pdftotext`): inline PDF page-1 previews.
-- **`wl-clipboard` / `xclip`**: copy files as `text/uri-list` (`Ctrl-y`) for pasting directly into browsers/apps.
-- **`ripdrag` / `dragon-drop` / `blobdrop`**: floating drag-and-drop handle (`Ctrl-g`) for dragging files out of the terminal into GUI apps.
+- **`wl-clipboard` / `xclip`**: copy images (`image/png`) or files (`text/uri-list`) to the OS clipboard (`Ctrl-y`).
+- **`dragon-drop` / `ripdrag` / `blobdrop`** *(X11 fallback only)*: on Wayland, `fex` uses its built-in pure-Rust `fex --drag` window (`app_id = "fex-drag"`) with zero external dependencies.
 
 ```bash
 # Debian / Ubuntu
@@ -77,8 +77,8 @@ nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
 | `Space` / `v` | Toggle mark / clear marks |
 | `y` / `x` / `p` | Copy (yank) / cut / paste |
 | `Y` | Copy selected or marked path(s) to system clipboard (or OSC 52) |
-| `Ctrl-y` | Copy selected or marked file(s) to OS clipboard (`text/uri-list`) for pasting into browsers/apps |
-| `Ctrl-g` | Open floating drag-out handle (`ripdrag` / `dragon-drop` / `blobdrop`) |
+| `Ctrl-y` | Copy image (`image/png`) or file(s) (`text/uri-list`) to OS clipboard |
+| `Ctrl-g` | Open built-in themed Wayland drag-out popup (`fex --drag`, `app_id = "fex-drag"`) |
 | *Drop files* | Drop files onto the terminal window to Copy, Move, or Jump to them |
 | `r` | Rename selected item (or bulk rename in `$EDITOR` when 2+ items are marked) |
 | `a` / `A` | Create new file / directory |

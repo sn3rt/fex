@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod dir_size;
+mod drag_window;
 mod drop;
 mod fs_entry;
 mod input;
@@ -57,8 +58,16 @@ const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
     about = "Fast async 2-pane terminal file manager"
 )]
 struct Cli {
-    /// Starting directory (defaults to current working directory)
-    path: Option<PathBuf>,
+    /// Starting directory (or file paths to drag when --drag is passed)
+    paths: Vec<PathBuf>,
+
+    /// Launch the built-in Wayland drag-and-drop popup for the given path(s)
+    #[arg(long)]
+    drag: bool,
+
+    /// With --drag, keep the popup open after dropping instead of auto-closing
+    #[arg(long)]
+    keep: bool,
 
     /// Write the last visited directory to this file on exit (for shell cd wrappers)
     #[arg(long)]
@@ -211,7 +220,11 @@ async fn main() -> Result<()> {
     // errors report file:line cleanly to stderr.
     let (lua, config) = LuaRuntime::load(&cli_overrides)?;
 
-    let start_dir = match cli.path {
+    if cli.drag {
+        return drag_window::run_drag_window(cli.paths, &config.theme, cli.keep);
+    }
+
+    let start_dir = match cli.paths.into_iter().next() {
         Some(p) if p.is_dir() => p,
         Some(p) => p
             .parent()
@@ -246,6 +259,7 @@ struct Channels {
     dir_size_tx: mpsc::UnboundedSender<DirSizeRequest>,
     op_tx: mpsc::UnboundedSender<TaskResult>,
     fuzzy_tx: mpsc::UnboundedSender<FuzzyBatch>,
+    cli_overrides: CliOverrides,
 }
 
 enum SuspendAction {
@@ -296,6 +310,7 @@ async fn run_app(
         dir_size_tx,
         op_tx,
         fuzzy_tx,
+        cli_overrides: cli_overrides.clone(),
     };
 
     if let Some(first_warn) = lua.startup_warnings.first() {
@@ -666,7 +681,11 @@ fn handle_action(
         Action::DragOut => {
             let targets = app.active_targets();
             if !targets.is_empty() {
-                match ops::spawn_drag_source(&targets, app.config.drag_cmd.as_ref()) {
+                match ops::spawn_drag_source(
+                    &targets,
+                    app.config.drag_cmd.as_ref(),
+                    &channels.cli_overrides,
+                ) {
                     Ok(tool) => {
                         app.set_info(format!("Drag ready for {} item(s) ({tool})", targets.len()));
                     }

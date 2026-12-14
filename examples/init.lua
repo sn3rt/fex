@@ -14,7 +14,7 @@ fex.sort = "name"          -- "name" | "size" | "mtime" | "ext"
 fex.dir_size = "auto"      -- "auto" (capped background scan) | "on_demand" (press D) | "off"
 fex.trash = true           -- true: d moves to Trash ([P] permanent); false: d deletes permanently
 fex.drop_action = "ask"    -- "ask" (Copy/Move/Jump modal) | "copy" | "move"
--- fex.drag_cmd = { command = "ripdrag", args = { "-a", "-x" } }  -- auto-detects ripdrag/dragon/blobdrop
+-- fex.drag_cmd = { command = "ripdrag", args = { "-a", "-x" } }  -- optional override (Wayland uses built-in themed fex --drag)
 fex.pane_ratio = 45        -- left pane percentage (15..85)
 
 if fex.has_executable("nvim") then
