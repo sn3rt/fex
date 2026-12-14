@@ -657,7 +657,7 @@ fn handle_action(
             if !targets.is_empty() {
                 match ops::copy_files_to_clipboard(&targets) {
                     Ok(via) => {
-                        app.set_info(format!("Copied {} file(s) as URI ({via})", targets.len()));
+                        app.set_info(format!("Copied {} item(s) ({via})", targets.len()));
                     }
                     Err(err) => app.set_error(format!("{err}")),
                 }

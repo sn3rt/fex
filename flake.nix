@@ -53,7 +53,7 @@
 
           postInstall = ''
             wrapProgram $out/bin/fex \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils ]}
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils pkgs.ripdrag ]}
           '';
 
           meta = with pkgs.lib; {

@@ -1,16 +1,18 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use image::ImageFormat;
 
 use crate::config::{DragCommand, executable_on_path};
 use crate::drop::paths_to_uri_list;
+use crate::fs_entry::FileKind;
 
 #[derive(Debug, Clone)]
 pub enum Clipboard {
@@ -302,40 +304,88 @@ pub fn osc52_clipboard_sequence(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
-/// Copies files to the OS clipboard as `text/uri-list` so `Ctrl-V` in browsers,
-/// Discord, Slack, and GUI apps attaches/pastes the actual file(s).
-pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<&'static str> {
-    if paths.is_empty() {
-        bail!("no files selected");
+fn encode_image_as_png(path: &Path) -> Result<Vec<u8>> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return fs::read(path)
+            .with_context(|| format!("failed to read PNG image {}", path.display()));
     }
-    let uri_list = paths_to_uri_list(paths);
+    let img = image::ImageReader::open(path)
+        .with_context(|| format!("failed to open image {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("failed to detect image format for {}", path.display()))?
+        .decode()
+        .with_context(|| format!("failed to decode image {}", path.display()))?;
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png)
+        .context("failed to encode image as PNG")?;
+    Ok(out.into_inner())
+}
 
-    let mut candidates: Vec<(&'static str, &[&str])> = Vec::new();
+fn pipe_bytes_to_clipboard(mime: &str, bytes: &[u8]) -> Result<&'static str> {
+    let mut candidates: Vec<(&'static str, Vec<&str>)> = Vec::new();
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && executable_on_path("wl-copy") {
-        candidates.push(("wl-copy", &["--type", "text/uri-list"]));
+        candidates.push(("wl-copy", vec!["--type", mime]));
     }
     if std::env::var_os("DISPLAY").is_some() && executable_on_path("xclip") {
-        candidates.push(("xclip", &["-selection", "clipboard", "-t", "text/uri-list"]));
+        candidates.push(("xclip", vec!["-selection", "clipboard", "-t", mime]));
     }
 
+    if candidates.is_empty() {
+        bail!("no clipboard tool found (install wl-clipboard or xclip)");
+    }
+
+    let mut last_err = String::new();
     for (cmd, args) in candidates {
-        if let Ok(mut child) = Command::new(cmd)
-            .args(args)
+        // Must use Stdio::null() for stdout/stderr (never piped) because `wl-copy`
+        // forks a background clipboard daemon that inherits open fds; reading a
+        // piped stderr to EOF would block until the clipboard is overwritten.
+        match Command::new(cmd)
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(uri_list.as_bytes());
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(bytes);
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => return Ok(cmd),
+                    Ok(status) => last_err = format!("{cmd} exited with {status}"),
+                    Err(e) => last_err = format!("{cmd}: {e}"),
+                }
             }
-            if child.wait().is_ok_and(|s| s.success()) {
-                return Ok(cmd);
-            }
+            Err(e) => last_err = format!("{cmd}: {e}"),
         }
     }
 
-    bail!("no file-clipboard tool found (install wl-clipboard or xclip)")
+    bail!("clipboard copy failed ({last_err})")
+}
+
+/// Copies a single image as `image/png` (so `Ctrl-V` pastes directly into browsers,
+/// Discord, Slack, and image editors) or copies other/multiple files as `text/uri-list`.
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<String> {
+    if paths.is_empty() {
+        bail!("no files selected");
+    }
+
+    if paths.len() == 1
+        && !paths[0].is_dir()
+        && FileKind::classify(&paths[0], false) == FileKind::Image
+    {
+        let png_bytes = encode_image_as_png(&paths[0])?;
+        let via = pipe_bytes_to_clipboard("image/png", &png_bytes)?;
+        return Ok(format!("image/png via {via}"));
+    }
+
+    let uri_list = paths_to_uri_list(paths);
+    let via = pipe_bytes_to_clipboard("text/uri-list", uri_list.as_bytes())?;
+    Ok(format!("text/uri-list via {via}"))
 }
 
 /// Launches a floating Wayland/X11 drag-source helper (`ripdrag`, `dragon-drop`,
@@ -520,5 +570,16 @@ mod tests {
             .is_err()
         );
         assert!(apply_bulk_rename(&[a, b], &["only_one.txt".to_string()]).is_err());
+    }
+
+    #[test]
+    fn encodes_non_png_image_as_png_bytes() {
+        let dir = TempDir::new().unwrap();
+        let jpg_path = dir.path().join("photo.jpg");
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+        img.save(&jpg_path).unwrap();
+
+        let png_bytes = encode_image_as_png(&jpg_path).unwrap();
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 }
