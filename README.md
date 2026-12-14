@@ -79,7 +79,7 @@ nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
 | `Y` | Copy selected or marked path(s) to system clipboard (or OSC 52) |
 | `Ctrl-y` | Copy image (`image/png`) or file(s) (`text/uri-list`) to OS clipboard |
 | `Ctrl-g` | Open built-in themed Wayland drag-out popup (`fex --drag`, `app_id = "fex-drag"`) |
-| *Drop files* | Drop files onto the terminal window to Copy, Move, or Jump to them |
+| *Drop files* | Drop files onto the terminal window to Copy, Move, Symlink, Go to location, Open, or Yank |
 | `r` | Rename selected item (or bulk rename in `$EDITOR` when 2+ items are marked) |
 | `a` / `A` | Create new file / directory |
 | `d` / `Delete` | Move to Trash (or press `P` in modal for permanent delete) |

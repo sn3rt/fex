@@ -697,14 +697,21 @@ fn handle_action(
             if let InputMode::ConfirmDrop(sources) =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                spawn_drop_transfer(app, sources, false, &channels.op_tx);
+                spawn_drop_transfer(app, sources, DropTransferKind::Copy, &channels.op_tx);
             }
         }
         Action::ConfirmDropMove => {
             if let InputMode::ConfirmDrop(sources) =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                spawn_drop_transfer(app, sources, true, &channels.op_tx);
+                spawn_drop_transfer(app, sources, DropTransferKind::Move, &channels.op_tx);
+            }
+        }
+        Action::ConfirmDropSymlink => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+            {
+                spawn_drop_transfer(app, sources, DropTransferKind::Symlink, &channels.op_tx);
             }
         }
         Action::ConfirmDropJump => {
@@ -725,6 +732,38 @@ fn handle_action(
                     Ok(()) => needs_preview = true,
                     Err(err) => app.set_error(format!("{err}")),
                 }
+            }
+        }
+        Action::ConfirmDropOpen => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+                && let Some(first) = sources.into_iter().next()
+            {
+                if first.is_dir() {
+                    match app.change_dir(first, None) {
+                        Ok(()) => needs_preview = true,
+                        Err(err) => app.set_error(format!("{err}")),
+                    }
+                } else {
+                    match FileEntry::from_path(first) {
+                        Ok(entry) => {
+                            if let Some(spec) = resolve_open_spec(app, lua, &entry, channels) {
+                                suspend_action = Some(SuspendAction::Open(spec));
+                            }
+                        }
+                        Err(err) => app.set_error(format!("Cannot open dropped file: {err}")),
+                    }
+                }
+            }
+        }
+        Action::ConfirmDropYank => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+                && !sources.is_empty()
+            {
+                let count = sources.len();
+                app.clipboard = Some(Clipboard::Copy(sources));
+                app.set_info(format!("Yanked {count} dropped item(s) — press p to paste"));
             }
         }
         Action::Subshell => {
@@ -1050,10 +1089,10 @@ fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {
                     app.mode = InputMode::ConfirmDrop(dropped);
                 }
                 DropAction::Copy => {
-                    spawn_drop_transfer(app, dropped, false, &channels.op_tx);
+                    spawn_drop_transfer(app, dropped, DropTransferKind::Copy, &channels.op_tx);
                 }
                 DropAction::Move => {
-                    spawn_drop_transfer(app, dropped, true, &channels.op_tx);
+                    spawn_drop_transfer(app, dropped, DropTransferKind::Move, &channels.op_tx);
                 }
             }
         }
@@ -1061,10 +1100,17 @@ fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DropTransferKind {
+    Copy,
+    Move,
+    Symlink,
+}
+
 fn spawn_drop_transfer(
     app: &mut App,
     sources: Vec<PathBuf>,
-    is_move: bool,
+    kind: DropTransferKind,
     op_tx: &mpsc::UnboundedSender<TaskResult>,
 ) {
     if app.op_in_progress {
@@ -1075,24 +1121,31 @@ fn spawn_drop_transfer(
     let tx = op_tx.clone();
     app.op_in_progress = true;
     tokio::task::spawn_blocking(move || {
-        let result = if is_move {
-            match ops::move_entries(&sources, &dest_dir) {
+        let result = match kind {
+            DropTransferKind::Move => match ops::move_entries(&sources, &dest_dir) {
                 Ok(n) => TaskResult::Ok {
                     message: format!("Moved {n} dropped item(s)"),
                     select_path: None,
                     clear_clipboard: false,
                 },
                 Err(e) => TaskResult::Err(format!("Drop move failed: {e}")),
-            }
-        } else {
-            match ops::copy_entries(&sources, &dest_dir) {
+            },
+            DropTransferKind::Copy => match ops::copy_entries(&sources, &dest_dir) {
                 Ok(n) => TaskResult::Ok {
                     message: format!("Copied {n} dropped item(s)"),
                     select_path: None,
                     clear_clipboard: false,
                 },
                 Err(e) => TaskResult::Err(format!("Drop copy failed: {e}")),
-            }
+            },
+            DropTransferKind::Symlink => match ops::symlink_entries(&sources, &dest_dir) {
+                Ok(n) => TaskResult::Ok {
+                    message: format!("Linked {n} dropped item(s)"),
+                    select_path: None,
+                    clear_clipboard: false,
+                },
+                Err(e) => TaskResult::Err(format!("Drop symlink failed: {e}")),
+            },
         };
         let _ = tx.send(result);
     });

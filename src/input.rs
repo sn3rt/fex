@@ -29,7 +29,10 @@ pub enum Action {
     ConfirmPermanentDelete,
     ConfirmDropCopy,
     ConfirmDropMove,
+    ConfirmDropSymlink,
     ConfirmDropJump,
+    ConfirmDropOpen,
+    ConfirmDropYank,
     StartRename,
     StartNewFile,
     StartNewDir,
@@ -83,7 +86,10 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
         InputMode::ConfirmDrop(_) => match key.code {
             KeyCode::Char('c' | 'C') | KeyCode::Enter => Action::ConfirmDropCopy,
             KeyCode::Char('m' | 'M') => Action::ConfirmDropMove,
+            KeyCode::Char('l' | 'L') => Action::ConfirmDropSymlink,
             KeyCode::Char('g' | 'G') => Action::ConfirmDropJump,
+            KeyCode::Char('o' | 'O') => Action::ConfirmDropOpen,
+            KeyCode::Char('y' | 'Y') => Action::ConfirmDropYank,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Action::CancelModal,
             _ => Action::None,
         },
@@ -283,6 +289,27 @@ mod tests {
                 &drop_mode
             ),
             Action::ConfirmDropJump
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+                &drop_mode
+            ),
+            Action::ConfirmDropSymlink
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+                &drop_mode
+            ),
+            Action::ConfirmDropOpen
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                &drop_mode
+            ),
+            Action::ConfirmDropYank
         );
     }
 }

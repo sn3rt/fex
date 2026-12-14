@@ -176,6 +176,26 @@ pub fn move_entries(sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
     Ok(count)
 }
 
+pub fn symlink_entries(sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for src in sources {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let target = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        let dst = unique_dest_path(dest_dir, name);
+        std::os::unix::fs::symlink(&target, &dst).with_context(|| {
+            format!(
+                "failed to create symlink {} -> {}",
+                dst.display(),
+                target.display()
+            )
+        })?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 pub fn delete_entries(targets: &[PathBuf]) -> Result<usize> {
     let mut count = 0;
     for target in targets {
@@ -610,5 +630,37 @@ mod tests {
 
         let png_bytes = encode_image_as_png(&jpg_path).unwrap();
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn symlink_entries_creates_unique_symlinks() {
+        let root = TempDir::new().unwrap();
+        let src = root.path().join("note.txt");
+        fs::write(&src, "hello").unwrap();
+        let dest = root.path().join("links");
+        fs::create_dir(&dest).unwrap();
+
+        assert_eq!(
+            symlink_entries(std::slice::from_ref(&src), &dest).unwrap(),
+            1
+        );
+        let first = dest.join("note.txt");
+        assert!(
+            fs::symlink_metadata(&first)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "hello");
+
+        // Second symlink into the same directory avoids collision.
+        assert_eq!(symlink_entries(&[src], &dest).unwrap(), 1);
+        let second = dest.join("note (1).txt");
+        assert!(
+            fs::symlink_metadata(&second)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

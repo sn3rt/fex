@@ -817,12 +817,35 @@ fn render_confirm_drop(
         ),
         Span::raw("Move   "),
         Span::styled(
-            "[g] ",
+            "[l] ",
+            Style::default()
+                .fg(theme.symlink)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Symlink"),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " [g] ",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("Jump   "),
+        Span::raw("Go to   "),
+        Span::styled(
+            "[o] ",
+            Style::default()
+                .fg(theme.executable)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Open   "),
+        Span::styled(
+            "[y] ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Yank   "),
         Span::styled("[Esc] ", Style::default().fg(theme.muted)),
         Span::raw("Cancel"),
     ]));

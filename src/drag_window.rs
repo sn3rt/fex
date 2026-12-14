@@ -21,22 +21,19 @@ use crate::drop::paths_to_uri_list;
 use crate::fs_entry::FileKind;
 use crate::ops::encode_image_as_png;
 
-const WIN_W: u32 = 360;
-const PAD: i32 = 12;
-const HEADER_H: i32 = 34;
-const DRAG_ALL_H: i32 = 36;
-const ROW_H: i32 = 42;
-const ROW_GAP: i32 = 6;
-const FOOTER_H: i32 = 24;
+const WIN_W: u32 = 260;
+const PAD: i32 = 6;
+const DRAG_ALL_H: i32 = 28;
+const ROW_H: i32 = 36;
+const ROW_GAP: i32 = 4;
 const MAX_VISIBLE_ROWS: usize = 8;
-const THUMB_SIZE: u32 = 28;
+const THUMB_SIZE: u32 = 24;
 const BTN_LEFT: u32 = 0x110;
 const KEY_ESC: u32 = 1;
 const KEY_Q: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitTarget {
-    CloseButton,
     DragAll,
     Item(usize),
 }
@@ -355,7 +352,6 @@ struct LayoutMetrics {
     height: u32,
     visible_rows: usize,
     list_top_y: i32,
-    close_rect: (i32, i32, i32, i32),
     drag_all_rect: Option<(i32, i32, i32, i32)>,
 }
 
@@ -363,8 +359,7 @@ impl LayoutMetrics {
     fn compute(item_count: usize) -> Self {
         let has_drag_all = item_count > 1;
         let visible_rows = item_count.clamp(1, MAX_VISIBLE_ROWS);
-        let close_rect = (WIN_W as i32 - PAD - 24, PAD + 3, 24, 24);
-        let mut y = PAD + HEADER_H;
+        let mut y = PAD;
         let drag_all_rect = if has_drag_all {
             let rect = (PAD, y, WIN_W as i32 - PAD * 2, DRAG_ALL_H);
             y += DRAG_ALL_H + ROW_GAP;
@@ -374,13 +369,12 @@ impl LayoutMetrics {
         };
         let list_top_y = y;
         let rows_h = (visible_rows as i32) * ROW_H + ((visible_rows as i32 - 1).max(0)) * ROW_GAP;
-        let total_h = (list_top_y + rows_h + PAD + FOOTER_H) as u32;
+        let total_h = (list_top_y + rows_h + PAD) as u32;
         Self {
             width: WIN_W,
             height: total_h,
             visible_rows,
             list_top_y,
-            close_rect,
             drag_all_rect,
         }
     }
@@ -399,9 +393,6 @@ impl LayoutMetrics {
     ) -> Option<HitTarget> {
         let px = x as i32;
         let py = y as i32;
-        if point_in_rect(px, py, self.close_rect) {
-            return Some(HitTarget::CloseButton);
-        }
         if let Some(rect) = self.drag_all_rect
             && point_in_rect(px, py, rect)
         {
@@ -465,43 +456,21 @@ fn render_window_canvas(
 ) -> Canvas {
     let mut canvas = Canvas::new(layout.width, layout.height);
     canvas.clear(palette.bg);
+    let outer_border = if dragging {
+        palette.accent
+    } else {
+        palette.border
+    };
     canvas.stroke_rounded_rect(
         0,
         0,
         layout.width as i32,
         layout.height as i32,
-        8,
-        palette.border,
+        6,
+        outer_border,
     );
 
-    // Header
-    let title = format!("fex drag ({})", items.len());
-    canvas.draw_text(
-        PAD + 2,
-        PAD + 8,
-        &title,
-        FontWeight::Bold,
-        palette.accent,
-        layout.width as i32 - PAD * 2 - 34,
-    );
-
-    // Close [x] button
-    let (cx, cy, cw, ch) = layout.close_rect;
-    let close_bg = if hovered == Some(HitTarget::CloseButton) {
-        palette.selected
-    } else {
-        palette.surface
-    };
-    let close_border = if hovered == Some(HitTarget::CloseButton) {
-        palette.accent
-    } else {
-        palette.border
-    };
-    canvas.fill_rounded_rect(cx, cy, cw, ch, 5, close_bg);
-    canvas.stroke_rounded_rect(cx, cy, cw, ch, 5, close_border);
-    canvas.draw_text(cx + 7, cy + 4, "x", FontWeight::Bold, palette.fg, 14);
-
-    // Drag All button (when 2+ files)
+    // Compact "Drag All" bar when 2+ files are queued.
     if let Some((dx, dy, dw, dh)) = layout.drag_all_rect {
         let is_hov = hovered == Some(HitTarget::DragAll);
         let fill = if is_hov {
@@ -514,20 +483,20 @@ fn render_window_canvas(
         } else {
             palette.border
         };
-        canvas.fill_rounded_rect(dx, dy, dw, dh, 6, fill);
-        canvas.stroke_rounded_rect(dx, dy, dw, dh, 6, border);
-        let label = format!(":: Drag All ({} items)", items.len());
+        canvas.fill_rounded_rect(dx, dy, dw, dh, 5, fill);
+        canvas.stroke_rounded_rect(dx, dy, dw, dh, 5, border);
+        let label = format!("Drag all ({})", items.len());
         canvas.draw_text(
-            dx + 12,
-            dy + 10,
+            dx + 10,
+            dy + 6,
             &label,
             FontWeight::Bold,
             palette.accent,
-            dw - 24,
+            dw - 20,
         );
     }
 
-    // Individual draggable file rows
+    // Individual draggable file rows.
     for vis in 0..layout.visible_rows {
         let idx = scroll_offset + vis;
         let Some(item) = items.get(idx) else { break };
@@ -543,63 +512,40 @@ fn render_window_canvas(
         } else {
             palette.border
         };
-        canvas.fill_rounded_rect(rx, ry, rw, rh, 6, fill);
-        canvas.stroke_rounded_rect(rx, ry, rw, rh, 6, border);
+        canvas.fill_rounded_rect(rx, ry, rw, rh, 5, fill);
+        canvas.stroke_rounded_rect(rx, ry, rw, rh, 5, border);
 
         if let Some((tw, th, ref rgba)) = item.thumb_rgba {
-            let tx = rx + 8 + ((THUMB_SIZE.saturating_sub(tw)) / 2) as i32;
+            let tx = rx + 6 + ((THUMB_SIZE.saturating_sub(tw)) / 2) as i32;
             let ty = ry + (rh - th as i32) / 2;
             canvas.blit_rgba(tx, ty, tw, th, rgba);
         } else {
             let (badge, badge_color) = palette.badge_for(item.kind);
-            canvas.fill_rounded_rect(rx + 8, ry + 9, 32, 24, 4, palette.bg);
-            canvas.stroke_rounded_rect(rx + 8, ry + 9, 32, 24, 4, badge_color);
-            canvas.draw_text(rx + 12, ry + 14, badge, FontWeight::Bold, badge_color, 26);
+            canvas.fill_rounded_rect(rx + 6, ry + 7, 30, 22, 4, palette.bg);
+            canvas.stroke_rounded_rect(rx + 6, ry + 7, 30, 22, 4, badge_color);
+            canvas.draw_text(rx + 9, ry + 10, badge, FontWeight::Bold, badge_color, 26);
         }
 
         canvas.draw_text(
-            rx + 48,
-            ry + 13,
+            rx + 42,
+            ry + 10,
             &item.name,
             FontWeight::Regular,
             palette.fg,
-            rw - 58,
+            rw - 48,
         );
     }
-
-    // Footer status
-    let footer_y = layout.height as i32 - FOOTER_H + 3;
-    let footer_text = if dragging {
-        "Drop into target window...".to_string()
-    } else if items.len() > layout.visible_rows {
-        format!(
-            "Drag item out | {}-{}/{} | Esc close",
-            scroll_offset + 1,
-            (scroll_offset + layout.visible_rows).min(items.len()),
-            items.len()
-        )
-    } else {
-        "Grab & drag item out | Esc / q close".to_string()
-    };
-    canvas.draw_text(
-        PAD + 2,
-        footer_y,
-        &footer_text,
-        FontWeight::Regular,
-        palette.muted,
-        layout.width as i32 - PAD * 2,
-    );
 
     canvas
 }
 
 fn render_drag_icon_canvas(label: &str, palette: &Palette) -> Canvas {
-    let w = 220u32;
-    let h = 36u32;
+    let w = 180u32;
+    let h = 30u32;
     let mut canvas = Canvas::new(w, h);
     canvas.clear(palette.selected);
-    canvas.stroke_rounded_rect(0, 0, w as i32, h as i32, 8, palette.accent);
-    canvas.draw_text(10, 10, label, FontWeight::Bold, palette.fg, w as i32 - 20);
+    canvas.stroke_rounded_rect(0, 0, w as i32, h as i32, 6, palette.accent);
+    canvas.draw_text(8, 7, label, FontWeight::Bold, palette.fg, w as i32 - 16);
     canvas
 }
 
@@ -1006,9 +952,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DragApp {
                     .layout
                     .hit_test(x, y, state.scroll_offset, state.items.len())
                 {
-                    Some(HitTarget::CloseButton) => {
-                        state.running = false;
-                    }
                     Some(HitTarget::DragAll) => {
                         let paths: Vec<PathBuf> =
                             state.items.iter().map(|i| i.path.clone()).collect();
@@ -1185,11 +1128,10 @@ mod tests {
         let layout = LayoutMetrics::compute(items.len());
         assert!(layout.drag_all_rect.is_some());
 
-        let (cx, cy, _, _) = layout.close_rect;
-        assert_eq!(
-            layout.hit_test(cx as f64 + 2.0, cy as f64 + 2.0, 0, items.len()),
-            Some(HitTarget::CloseButton)
-        );
+        let single_layout = LayoutMetrics::compute(1);
+        assert!(single_layout.drag_all_rect.is_none());
+        assert!(single_layout.height < 60);
+
         let (dx, dy, _, _) = layout.drag_all_rect.unwrap();
         assert_eq!(
             layout.hit_test(dx as f64 + 5.0, dy as f64 + 5.0, 0, items.len()),
@@ -1219,8 +1161,8 @@ mod tests {
             canvas.pixels.len(),
             (layout.width * layout.height * 4) as usize
         );
-        // Verify background pixel matches BGR(30, 20, 16, 255) inside non-border margin.
-        let sample_idx = ((5 * layout.width + 5) * 4) as usize;
+        // Verify background pixel matches BGR(30, 20, 16, 255) inside the top margin.
+        let sample_idx = ((3 * layout.width + layout.width / 2) * 4) as usize;
         assert_eq!(
             &canvas.pixels[sample_idx..sample_idx + 4],
             &[30, 20, 16, 255]
