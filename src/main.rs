@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -40,7 +43,7 @@ use crate::config::{
 };
 use crate::dir_size::{DirSizeRequest, spawn_dir_size_worker};
 use crate::fs_entry::{FileEntry, FileKind};
-use crate::input::{Action, map_key_event};
+use crate::input::{Action, map_key_event, map_mouse_event};
 use crate::ops::Clipboard;
 use crate::preview::spawn_preview_worker;
 use crate::preview::video_player::{VideoCommand, spawn_video_player};
@@ -98,16 +101,24 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
         original(info);
     }));
 }
 
-fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode().context("failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
         .context("failed to enter alternate screen")?;
+    if mouse {
+        execute!(stdout, EnableMouseCapture).context("failed to enable mouse capture")?;
+    }
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("failed to initialize ratatui terminal")
 }
@@ -116,6 +127,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
+        DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
@@ -123,7 +135,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
     let _ = terminal.backend_mut().flush();
 }
 
-fn reenter_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+fn reenter_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mouse: bool) -> Result<()> {
     // Reset terminal modes that interactive shells (zsh/bash) or editors may leave enabled
     // (application cursor keys, application keypad, bracketed paste) before resuming TUI.
     let backend = terminal.backend_mut();
@@ -134,6 +146,9 @@ fn reenter_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
         EnterAlternateScreen,
         EnableBracketedPaste
     );
+    if mouse {
+        let _ = execute!(backend, EnableMouseCapture);
+    }
     let _ = backend.flush();
 
     enable_raw_mode().context("failed to re-enable raw mode")?;
@@ -235,7 +250,7 @@ async fn main() -> Result<()> {
     };
 
     install_panic_hook();
-    let mut terminal = setup_terminal()?;
+    let mut terminal = setup_terminal(config.mouse)?;
 
     // Query terminal graphics protocol (Kitty / Sixel / iTerm2) after entering raw mode;
     // gracefully fall back to Unicode half-blocks if unsupported or unresponsive.
@@ -428,6 +443,13 @@ async fn run_app(
                         app.clear_status();
                         handle_paste_event(&mut app, &text, &channels);
                         watcher.watch(&app.cwd);
+                    }
+                    Event::Mouse(ev) => {
+                        let action =
+                            map_mouse_event(ev, &app.mode, app.list_area, app.preview_area);
+                        if !matches!(action, Action::None) {
+                            handle_action(&mut app, &lua, action, &channels);
+                        }
                     }
                     Event::Resize(_, _) => {}
                     _ => {}
@@ -1217,7 +1239,7 @@ fn run_suspend_action(
                     .stdout(Stdio::inherit())
                     .stderr(Stdio::inherit())
                     .status();
-                if let Err(err) = reenter_terminal(terminal) {
+                if let Err(err) = reenter_terminal(terminal, app.config.mouse) {
                     app.set_error(format!("Terminal restore error: {err}"));
                     return;
                 }
@@ -1274,7 +1296,7 @@ fn run_suspend_action(
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status();
-            if let Err(err) = reenter_terminal(terminal) {
+            if let Err(err) = reenter_terminal(terminal, app.config.mouse) {
                 let _ = std::fs::remove_file(&tmp_path);
                 app.set_error(format!("Terminal restore error: {err}"));
                 return;
@@ -1312,7 +1334,7 @@ fn run_suspend_action(
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status();
-            if let Err(err) = reenter_terminal(terminal) {
+            if let Err(err) = reenter_terminal(terminal, app.config.mouse) {
                 app.set_error(format!("Terminal restore error: {err}"));
                 return;
             }

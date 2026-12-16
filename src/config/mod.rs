@@ -109,6 +109,10 @@ pub struct Config {
     pub drop_action: DropAction,
     pub drag_cmd: Option<DragCommand>,
     pub pane_ratio: u16,
+    /// Ask the terminal for the mouse: the wheel scrolls the list or the
+    /// preview, whichever it is over. Off leaves the terminal's own text
+    /// selection alone. Read at startup.
+    pub mouse: bool,
     pub editor: Option<String>,
     pub opener: Option<String>,
     pub preview: PreviewConfig,
@@ -125,6 +129,7 @@ impl Default for Config {
             drop_action: DropAction::Ask,
             drag_cmd: None,
             pane_ratio: 45,
+            mouse: true,
             editor: None,
             opener: None,
             preview: PreviewConfig::default(),

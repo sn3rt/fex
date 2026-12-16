@@ -45,6 +45,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ])
         .split(root[1]);
 
+    app.list_area = panes[0];
+    app.preview_area = panes[1];
     render_file_list(frame, panes[0], app);
     render_preview(frame, panes[1], app);
 

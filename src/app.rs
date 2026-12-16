@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use ratatui_image::protocol::Protocol;
 
@@ -148,6 +149,10 @@ pub struct App {
     pub status: Option<StatusMessage>,
     pub should_quit: bool,
     pub op_in_progress: bool,
+    /// Where the file list and the preview were last drawn, so the mouse
+    /// wheel scrolls whichever it is over.
+    pub list_area: Rect,
+    pub preview_area: Rect,
 }
 
 impl App {
@@ -180,6 +185,8 @@ impl App {
             status: None,
             should_quit: false,
             op_in_progress: false,
+            list_area: Rect::default(),
+            preview_area: Rect::default(),
         };
         app.reload_dir(None)?;
         Ok(app)

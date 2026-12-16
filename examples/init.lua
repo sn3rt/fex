@@ -16,6 +16,7 @@ fex.trash = true           -- true: d moves to Trash ([P] permanent); false: d d
 fex.drop_action = "ask"    -- "ask" (Copy/Move/Jump modal) | "copy" | "move"
 -- fex.drag_cmd = { command = "ripdrag", args = { "-a", "-x" } }  -- optional override (Wayland uses built-in themed fex --drag)
 fex.pane_ratio = 45        -- left pane percentage (15..85)
+fex.mouse = true           -- wheel scrolls whichever pane it is over (false: terminal selects text)
 
 if fex.has_executable("nvim") then
   fex.editor = "nvim"

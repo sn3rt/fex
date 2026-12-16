@@ -1,4 +1,5 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 
 use crate::app::InputMode;
 
@@ -57,6 +58,31 @@ pub enum Action {
     Refresh,
     CalcDirSizes,
     ToggleVideoPlayback,
+}
+
+/// Lines (or entries) one notch of the wheel moves.
+pub const WHEEL_STEP: i32 = 3;
+
+/// What a mouse event does: the wheel scrolls the preview when it is over
+/// the preview and moves through the list when it is over the list. Other
+/// mouse events, and the wheel while a modal is open, do nothing.
+pub fn map_mouse_event(ev: MouseEvent, mode: &InputMode, list: Rect, preview: Rect) -> Action {
+    if !matches!(mode, InputMode::Normal | InputMode::Filter(_)) {
+        return Action::None;
+    }
+    let step = match ev.kind {
+        MouseEventKind::ScrollDown => WHEEL_STEP,
+        MouseEventKind::ScrollUp => -WHEEL_STEP,
+        _ => return Action::None,
+    };
+    let at = Position::new(ev.column, ev.row);
+    if preview.contains(at) {
+        Action::ScrollPreview(step)
+    } else if list.contains(at) {
+        Action::Move(step as isize)
+    } else {
+        Action::None
+    }
 }
 
 pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
@@ -211,6 +237,61 @@ fn map_normal_key(key: KeyEvent) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_whichever_pane_it_is_over() {
+        // The list on the left, the preview on the right (as 80 columns at 45%).
+        let list = Rect::new(0, 1, 36, 20);
+        let preview = Rect::new(36, 1, 44, 20);
+        let at = |kind, x, y| map_mouse_event(wheel(kind, x, y), &InputMode::Normal, list, preview);
+
+        assert_eq!(
+            at(MouseEventKind::ScrollDown, 50, 5),
+            Action::ScrollPreview(WHEEL_STEP)
+        );
+        assert_eq!(
+            at(MouseEventKind::ScrollUp, 79, 20),
+            Action::ScrollPreview(-WHEEL_STEP)
+        );
+        assert_eq!(
+            at(MouseEventKind::ScrollDown, 10, 5),
+            Action::Move(WHEEL_STEP as isize)
+        );
+        assert_eq!(
+            at(MouseEventKind::ScrollUp, 35, 5),
+            Action::Move(-WHEEL_STEP as isize)
+        );
+        // The header and status bar, and anything but the wheel, do nothing.
+        assert_eq!(at(MouseEventKind::ScrollDown, 50, 0), Action::None);
+        assert_eq!(at(MouseEventKind::ScrollDown, 50, 21), Action::None);
+        assert_eq!(
+            at(
+                MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                50,
+                5
+            ),
+            Action::None
+        );
+        // A dialog open on top keeps the wheel from reaching what is beneath.
+        assert_eq!(
+            map_mouse_event(
+                wheel(MouseEventKind::ScrollDown, 50, 5),
+                &InputMode::Help,
+                list,
+                preview
+            ),
+            Action::None
+        );
+    }
 
     #[test]
     fn right_and_l_only_enter_dirs_while_enter_opens() {

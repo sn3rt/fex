@@ -400,6 +400,9 @@ impl LuaRuntime {
         if let Value::Integer(n) = fex.get::<Value>("pane_ratio")? {
             config.pane_ratio = (n as u16).clamp(15, 85);
         }
+        if let Value::Boolean(b) = fex.get::<Value>("mouse")? {
+            config.mouse = b;
+        }
         if let Value::String(s) = fex.get::<Value>("editor")? {
             let val = s.to_str()?.trim().to_string();
             if !val.is_empty() {
@@ -1090,6 +1093,7 @@ local fex = require("fex")
 fex.show_hidden = true
 fex.sort = "size"
 fex.pane_ratio = 35
+fex.mouse = false
 fex.preview = {
   max_lines = 120,
   syntax_theme = "InspiredGitHub",
@@ -1113,6 +1117,7 @@ fex.keys["f4"] = "toggle_hidden"
         assert!(cfg.show_hidden);
         assert_eq!(cfg.sort_mode, crate::fs_entry::SortMode::Size);
         assert_eq!(cfg.pane_ratio, 35);
+        assert!(!cfg.mouse, "fex.mouse = false turns the mouse off");
         assert_eq!(cfg.preview.max_lines, 120);
         // Unmentioned nested setting stays at default (Rule 1).
         assert_eq!(cfg.preview.max_bytes, 256 * 1024);
@@ -1336,6 +1341,7 @@ fex.openers["pdf"] = { command = "zathura", args = { "--fork" }, terminal = fals
         let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
         assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
         assert_eq!(cfg.pane_ratio, 45);
+        assert!(cfg.mouse, "the mouse is on by default");
         assert_eq!(cfg.preview.max_lines, 300);
     }
 

@@ -7,7 +7,7 @@ A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`)
 - **2-pane async TUI** (`current directory | live preview`) with vim-style navigation, per-directory cursor memory, and debounced auto-refresh watching (`notify`).
 - **Live search**: in-directory fuzzy filter (`/`) and async `.gitignore`-aware recursive fuzzy finder (`Ctrl-f`).
 - **Inline previews** (non-blocking, cancelled immediately on cursor movement):
-  - **Text & code**: syntax-highlighted (`syntect`) with binary detection and scrolling (`J`/`K`).
+  - **Text & code**: syntax-highlighted (`syntect`) with binary detection and scrolling (`J`/`K`, or the mouse wheel over the preview).
   - **Images**: Kitty Graphics, Sixel, iTerm2, and automatic Unicode half-block fallback (`ratatui-image`).
   - **Videos**: inline animated playback right inside the preview pane (`ffmpeg` PPM frame stream, `P` to play/pause, muted by default) + `ffprobe` resolution/duration/codec/fps metadata.
   - **Audio**: `ffprobe` tags (title, artist, album, bitrate, sample rate) + cached embedded cover art.
@@ -71,6 +71,7 @@ nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
 | `/` / `Esc` | Live filter current directory / clear filter |
 | `Ctrl-f` | Recursive fuzzy file finder |
 | `J` / `K` / `PgDn` / `PgUp` | Scroll text / archive / PDF preview |
+| Mouse wheel | Over the preview: scroll it. Over the list: move through the files |
 | `P` | Play / pause inline video preview |
 | `.` | Toggle hidden files |
 | `s` | Cycle sort mode (`name`, `size`, `mtime`, `ext`) |
@@ -101,6 +102,7 @@ fex.sort = "name"
 fex.dir_size = "auto"      -- "auto" | "on_demand" | "off"
 fex.trash = true
 fex.pane_ratio = 45
+fex.mouse = true           -- wheel scrolls the list or preview; false keeps the terminal's own text selection (read at startup)
 
 fex.preview = {
   max_lines = 300,
