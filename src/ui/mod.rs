@@ -409,7 +409,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
                     if let Some(live) = live_video_frame {
                         frame.render_widget(Image::new(live), chunks[0]);
                     } else if let Some(proto) = protocol {
-                        let image_widget = StatefulImage::default().resize(Resize::Fit(None));
+                        let image_widget = StatefulImage::default().resize(Resize::Scale(None));
                         frame.render_stateful_widget(image_widget, chunks[0], proto);
                     }
 

@@ -396,7 +396,7 @@ async fn run_ffmpeg_extract(video_path: &Path, seek_secs: f64, out_path: &Path) 
             "-frames:v",
             "1",
             "-vf",
-            "scale='min(960,iw)':-2",
+            "scale='min(1280,iw)':-2",
             "-q:v",
             "3",
         ])
@@ -420,7 +420,7 @@ async fn run_ffmpeg_extract(video_path: &Path, seek_secs: f64, out_path: &Path) 
 }
 
 pub async fn extract_video_thumbnail(path: &Path, duration_secs: Option<f64>) -> Result<PathBuf> {
-    let cache_path = thumbnail_cache_path(path, "video", "jpg")?;
+    let cache_path = thumbnail_cache_path(path, "video-v2", "jpg")?;
     if let Ok(meta) = fs::metadata(&cache_path)
         && meta.len() > 0
     {

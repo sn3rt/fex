@@ -31,7 +31,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -46,7 +46,7 @@ use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event, map_mouse_event};
 use crate::ops::Clipboard;
 use crate::preview::spawn_preview_worker;
-use crate::preview::video_player::{VideoCommand, spawn_video_player};
+use crate::preview::video_player::{VideoCommand, kitty_delete_video_seq, spawn_video_player};
 use crate::prompt::PromptState;
 use crate::search::{FuzzyBatch, spawn_fuzzy_walk};
 use crate::watcher::{ConfigWatcher, DirWatcher};
@@ -300,6 +300,8 @@ async fn run_app(
 ) -> Result<PathBuf> {
     let preview_cfg = Arc::new(RwLock::new(config.preview.clone()));
     let mut app = App::new(start_dir, config)?;
+    let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
+    let is_tmux = picker.tmux_detected();
     let (preview_tx, mut preview_rx) =
         spawn_preview_worker(picker.clone(), Arc::clone(&preview_cfg));
     let (video_tx, mut video_rx) = spawn_video_player(
@@ -349,12 +351,33 @@ async fn run_app(
     let mut input = TerminalInput::spawn();
     let mut watch_deadline: Option<Instant> = None;
     let mut cfg_watch_deadline: Option<Instant> = None;
+    let mut had_live_video = false;
 
     loop {
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let has_live_video = app.video_frame.is_some();
+        // Wrap every render in DEC Mode 2026 Synchronized Output so terminals (Kitty, forn,
+        // Ghostty, Foot, WezTerm) paint each frame atomically with zero mid-frame tearing
+        // or black patches during live video playback.
+        let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
+        if is_kitty && had_live_video && !has_live_video {
+            let _ = terminal
+                .backend_mut()
+                .write_all(kitty_delete_video_seq(is_tmux).as_bytes());
+        }
+        let draw_res = terminal.draw(|frame| ui::draw(frame, &mut app)).map(|_| ());
+        let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
+        let _ = terminal.backend_mut().flush();
+        draw_res?;
+        had_live_video = has_live_video;
 
         if app.should_quit {
             let _ = channels.video_tx.send(VideoCommand::Stop);
+            if is_kitty && had_live_video {
+                let _ = terminal
+                    .backend_mut()
+                    .write_all(kitty_delete_video_seq(is_tmux).as_bytes());
+                let _ = terminal.backend_mut().flush();
+            }
             break;
         }
 

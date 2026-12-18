@@ -28,8 +28,8 @@ fex.preview = {
   debounce_ms = 35,
   syntax_theme = "base16-ocean.dark",
   video_autoplay = true,
-  video_fps = 12,
-  video_max_width = 360,
+  video_fps = 15,
+  video_max_width = 1280,
 }
 
 -- Theme colors (hot-reloaded automatically when init.lua or lua/palette.lua changes!)
