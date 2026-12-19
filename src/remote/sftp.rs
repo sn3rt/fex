@@ -400,7 +400,17 @@ impl SftpClient {
     }
 
     /// Reads up to `max_bytes` from a remote file (plus returns whether more bytes remain).
-    pub async fn read_prefix(&mut self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
+    /// `is_cancelled` is polled between 64 KiB chunks so an aborted preview stops early
+    /// while still cleanly closing the SFTP handle and keeping the wire stream synchronized.
+    pub async fn read_prefix_cancellable<F>(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        is_cancelled: F,
+    ) -> Result<(Vec<u8>, bool)>
+    where
+        F: Fn() -> bool,
+    {
         let handle = self.open_file(path, SSH_FXF_READ).await?;
         let mut out = Vec::with_capacity(max_bytes.min(IO_CHUNK_BYTES));
         let mut truncated = false;
@@ -408,6 +418,9 @@ impl SftpClient {
             let mut offset = 0u64;
             let limit = max_bytes.saturating_add(1);
             while out.len() < limit {
+                if is_cancelled() {
+                    bail!("cancelled");
+                }
                 let want = (limit - out.len()).min(IO_CHUNK_BYTES) as u32;
                 match self.read_chunk(&handle, offset, want).await? {
                     Some(chunk) if !chunk.is_empty() => {
@@ -429,7 +442,21 @@ impl SftpClient {
         Ok((out, truncated))
     }
 
-    pub async fn download_file(&mut self, remote_path: &str, local_path: &Path) -> Result<u64> {
+    #[cfg(test)]
+    pub async fn read_prefix(&mut self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
+        self.read_prefix_cancellable(path, max_bytes, || false)
+            .await
+    }
+
+    pub async fn download_file_cancellable<F>(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        is_cancelled: F,
+    ) -> Result<u64>
+    where
+        F: Fn() -> bool,
+    {
         if let Some(parent) = local_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -438,6 +465,9 @@ impl SftpClient {
         let res: Result<()> = async {
             let mut file = tokio::fs::File::create(local_path).await?;
             loop {
+                if is_cancelled() {
+                    bail!("cancelled");
+                }
                 match self
                     .read_chunk(&handle, total, IO_CHUNK_BYTES as u32)
                     .await?
@@ -454,8 +484,16 @@ impl SftpClient {
         }
         .await;
         let _ = self.close_handle(&handle).await;
+        if res.is_err() {
+            let _ = tokio::fs::remove_file(local_path).await;
+        }
         res?;
         Ok(total)
+    }
+
+    pub async fn download_file(&mut self, remote_path: &str, local_path: &Path) -> Result<u64> {
+        self.download_file_cancellable(remote_path, local_path, || false)
+            .await
     }
 
     pub async fn upload_file(&mut self, local_path: &Path, remote_path: &str) -> Result<u64> {

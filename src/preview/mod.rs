@@ -129,10 +129,12 @@ pub fn spawn_preview_worker(
             let res_tx_clone = res_tx.clone();
 
             active_task = Some(tokio::spawn(async move {
-                if matches!(
-                    latest.kind,
-                    FileKind::Image | FileKind::Video | FileKind::Audio | FileKind::Pdf
-                ) && cfg_clone.debounce_ms > 0
+                if (latest.remote.is_some()
+                    || matches!(
+                        latest.kind,
+                        FileKind::Image | FileKind::Video | FileKind::Audio | FileKind::Pdf
+                    ))
+                    && cfg_clone.debounce_ms > 0
                 {
                     tokio::time::sleep(Duration::from_millis(cfg_clone.debounce_ms)).await;
                 }
@@ -342,7 +344,7 @@ async fn generate_remote_preview(
                     entries.truncate(DIR_PREVIEW_LIMIT);
                     PreviewContent::Directory(entries)
                 }
-                Err(e) => PreviewContent::Error(format!("{e}")),
+                Err(e) => PreviewContent::Error(format!("{e:#}")),
             }
         }
         FileKind::Text => match session
@@ -364,7 +366,7 @@ async fn generate_remote_preview(
                     Err(e) => PreviewContent::Error(format!("preview task failed: {e}")),
                 }
             }
-            Err(e) => PreviewContent::Error(format!("{e}")),
+            Err(e) => PreviewContent::Error(format!("{e:#}")),
         },
         FileKind::Binary => remote_metadata_fallback(session, &remote_path).await,
         FileKind::Video => {

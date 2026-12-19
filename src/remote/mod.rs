@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::fs_entry::{FileEntry, FileKind, SortMode, sort_entries};
-use crate::remote::sftp::{SftpClient, join_remote_path};
+use crate::remote::sftp::{SftpClient, SftpStatusError, join_remote_path};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -301,14 +301,111 @@ struct SftpChannel {
     _child: Child,
 }
 
+enum SftpCommand {
+    ResolveInitialDir {
+        expanded: String,
+        fallback_home: PathBuf,
+        reply: oneshot::Sender<Result<PathBuf>>,
+    },
+    ListEntries {
+        dir: String,
+        show_hidden: bool,
+        sort_mode: SortMode,
+        reply: oneshot::Sender<Result<Vec<FileEntry>>>,
+    },
+    StatEntry {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<FileEntry>>,
+    },
+    ReadPrefix {
+        path: String,
+        max_bytes: usize,
+        reply: oneshot::Sender<Result<(Vec<u8>, bool)>>,
+    },
+    DownloadFile {
+        remote_path: String,
+        local_path: PathBuf,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    UploadFile {
+        local_path: PathBuf,
+        remote_path: String,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    DownloadRecursive {
+        remote_path: String,
+        local_dest: PathBuf,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    UploadRecursive {
+        local_path: PathBuf,
+        remote_dest: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    UniqueRemotePath {
+        dest_dir: String,
+        name: String,
+        reply: oneshot::Sender<PathBuf>,
+    },
+    CreateFile {
+        dir: String,
+        name: String,
+        reply: oneshot::Sender<Result<PathBuf>>,
+    },
+    CreateDir {
+        dir: String,
+        name: String,
+        reply: oneshot::Sender<Result<PathBuf>>,
+    },
+    RenameEntry {
+        src: PathBuf,
+        new_name: String,
+        reply: oneshot::Sender<Result<PathBuf>>,
+    },
+    DeleteEntries {
+        targets: Vec<PathBuf>,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    MoveEntries {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+}
+
+impl SftpCommand {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::ResolveInitialDir { reply, .. } => reply.is_closed(),
+            Self::ListEntries { reply, .. } => reply.is_closed(),
+            Self::StatEntry { reply, .. } => reply.is_closed(),
+            Self::ReadPrefix { reply, .. } => reply.is_closed(),
+            Self::DownloadFile { reply, .. } => reply.is_closed(),
+            Self::UploadFile { reply, .. } => reply.is_closed(),
+            Self::DownloadRecursive { reply, .. } => reply.is_closed(),
+            Self::UploadRecursive { reply, .. } => reply.is_closed(),
+            Self::UniqueRemotePath { reply, .. } => reply.is_closed(),
+            Self::CreateFile { reply, .. } => reply.is_closed(),
+            Self::CreateDir { reply, .. } => reply.is_closed(),
+            Self::RenameEntry { reply, .. } => reply.is_closed(),
+            Self::DeleteEntries { reply, .. } => reply.is_closed(),
+            Self::MoveEntries { reply, .. } => reply.is_closed(),
+        }
+    }
+}
+
 /// Active multiplexed OpenSSH + SFTP v3 session.
+///
+/// All SFTP traffic runs inside a dedicated background actor task so aborting a
+/// preview future never drops an in-flight SFTP read mid-packet or desynchronizes
+/// the underlying stdio pipe.
 pub struct SshSession {
     pub id: u64,
     pub target: SshTarget,
     pub remote_home: PathBuf,
     control_socket: PathBuf,
     cache_dir: PathBuf,
-    sftp: Mutex<SftpChannel>,
+    sftp_tx: mpsc::UnboundedSender<SftpCommand>,
 }
 
 impl SshSession {
@@ -441,12 +538,7 @@ impl SshSession {
         Ok((id, sock))
     }
 
-    pub async fn open_on_existing_master(
-        id: u64,
-        target: SshTarget,
-        control_socket: PathBuf,
-    ) -> Result<Self> {
-        let cache_dir = Self::make_cache_dir(id)?;
+    async fn spawn_sftp_channel(target: &SshTarget, control_socket: &Path) -> Result<SftpChannel> {
         let mut child = Command::new("ssh");
         child.args([
             "-T",
@@ -480,7 +572,33 @@ impl SshSession {
             .init()
             .await
             .context("SFTP handshake failed on remote host")?;
-        let remote_home = PathBuf::from(client.realpath(".").await.unwrap_or_else(|_| "/".into()));
+        Ok(SftpChannel {
+            client,
+            _child: proc,
+        })
+    }
+
+    pub async fn open_on_existing_master(
+        id: u64,
+        target: SshTarget,
+        control_socket: PathBuf,
+    ) -> Result<Self> {
+        let cache_dir = Self::make_cache_dir(id)?;
+        let mut channel = Self::spawn_sftp_channel(&target, &control_socket).await?;
+        let remote_home = PathBuf::from(
+            channel
+                .client
+                .realpath(".")
+                .await
+                .unwrap_or_else(|_| "/".into()),
+        );
+
+        let (sftp_tx, sftp_rx) = mpsc::unbounded_channel();
+        let actor_target = target.clone();
+        let actor_sock = control_socket.clone();
+        tokio::spawn(async move {
+            run_sftp_actor(channel, Some((actor_target, actor_sock)), sftp_rx).await;
+        });
 
         Ok(Self {
             id,
@@ -488,10 +606,7 @@ impl SshSession {
             remote_home,
             control_socket,
             cache_dir,
-            sftp: Mutex::new(SftpChannel {
-                client,
-                _child: proc,
-            }),
+            sftp_tx,
         })
     }
 
@@ -526,17 +641,15 @@ impl SshSession {
         } else {
             raw.clone()
         };
-        let mut guard = self.sftp.lock().await;
-        let resolved = guard.client.realpath(&expanded).await?;
-        let attrs = guard.client.stat(&resolved).await?;
-        if attrs.is_dir() {
-            Ok(PathBuf::from(resolved))
-        } else {
-            let p = PathBuf::from(&resolved);
-            Ok(p.parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.remote_home.clone()))
-        }
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::ResolveInitialDir {
+                expanded,
+                fallback_home: self.remote_home.clone(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn list_entries(
@@ -545,89 +658,27 @@ impl SshSession {
         show_hidden: bool,
         sort_mode: SortMode,
     ) -> Result<Vec<FileEntry>> {
-        let dir_str = dir.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        let raw_entries = guard
-            .client
-            .readdir(&dir_str)
-            .await
-            .with_context(|| format!("failed to list remote directory {dir_str}"))?;
-
-        let mut entries = Vec::with_capacity(raw_entries.len());
-        for item in raw_entries {
-            if !show_hidden && item.name.starts_with('.') {
-                continue;
-            }
-            let full_str = join_remote_path(&dir_str, &item.name);
-            let is_symlink = item.attrs.is_symlink();
-            let (symlink_target, effective_attrs) = if is_symlink {
-                let target = guard
-                    .client
-                    .readlink(&full_str)
-                    .await
-                    .ok()
-                    .map(PathBuf::from);
-                let eff = guard.client.stat(&full_str).await.unwrap_or(item.attrs);
-                (target, eff)
-            } else {
-                (None, item.attrs)
-            };
-
-            let path = PathBuf::from(&full_str);
-            let is_dir = effective_attrs.is_dir();
-            let kind = FileKind::classify(&path, is_dir);
-            entries.push(FileEntry {
-                path,
-                name: item.name,
-                is_dir,
-                is_symlink,
-                symlink_target,
-                size: effective_attrs.size.unwrap_or(0),
-                dir_size: None,
-                modified: effective_attrs.modified_time(),
-                mode: effective_attrs.permissions.unwrap_or(0o644),
-                kind,
-            });
-        }
-
-        sort_entries(&mut entries, sort_mode);
-        Ok(entries)
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::ListEntries {
+                dir: dir.to_string_lossy().into_owned(),
+                show_hidden,
+                sort_mode,
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn stat_entry(&self, remote_path: &Path) -> Result<FileEntry> {
-        let path_str = remote_path.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        let lattrs = guard.client.lstat(&path_str).await?;
-        let is_symlink = lattrs.is_symlink();
-        let (symlink_target, eff) = if is_symlink {
-            let target = guard
-                .client
-                .readlink(&path_str)
-                .await
-                .ok()
-                .map(PathBuf::from);
-            let s = guard.client.stat(&path_str).await.unwrap_or(lattrs);
-            (target, s)
-        } else {
-            (None, lattrs)
-        };
-        let is_dir = eff.is_dir();
-        let name = remote_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path_str.clone());
-        Ok(FileEntry {
-            path: remote_path.to_path_buf(),
-            name,
-            is_dir,
-            is_symlink,
-            symlink_target,
-            size: eff.size.unwrap_or(0),
-            dir_size: None,
-            modified: eff.modified_time(),
-            mode: eff.permissions.unwrap_or(0o644),
-            kind: FileKind::classify(remote_path, is_dir),
-        })
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::StatEntry {
+                path: remote_path.to_path_buf(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn read_prefix(
@@ -635,9 +686,15 @@ impl SshSession {
         remote_path: &Path,
         max_bytes: usize,
     ) -> Result<(Vec<u8>, bool)> {
-        let path_str = remote_path.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        guard.client.read_prefix(&path_str, max_bytes).await
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::ReadPrefix {
+                path: remote_path.to_string_lossy().into_owned(),
+                max_bytes,
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     /// Downloads a remote file into the per-session cache directory (keyed by path, size, mtime)
@@ -666,120 +723,137 @@ impl SshSession {
         {
             return Ok(cached);
         }
-        let tmp = cached.with_extension(format!("part-{}", std::process::id()));
-        let path_str = remote_path.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        guard.client.download_file(&path_str, &tmp).await?;
-        drop(guard);
+        let tmp = cached.with_extension(format!(
+            "part-{}-{:x}",
+            std::process::id(),
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::DownloadFile {
+                remote_path: remote_path.to_string_lossy().into_owned(),
+                local_path: tmp.clone(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))??;
         fs::rename(&tmp, &cached)?;
         Ok(cached)
     }
 
     pub async fn upload_file(&self, local_path: &Path, remote_path: &Path) -> Result<u64> {
-        let path_str = remote_path.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        guard.client.upload_file(local_path, &path_str).await
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::UploadFile {
+                local_path: local_path.to_path_buf(),
+                remote_path: remote_path.to_string_lossy().into_owned(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn download_recursive(&self, remote_path: &Path, local_dest: &Path) -> Result<()> {
-        let path_str = remote_path.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        guard.client.download_recursive(&path_str, local_dest).await
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::DownloadRecursive {
+                remote_path: remote_path.to_string_lossy().into_owned(),
+                local_dest: local_dest.to_path_buf(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn upload_recursive(&self, local_path: &Path, remote_dest: &Path) -> Result<()> {
-        let path_str = remote_dest.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        guard.client.upload_recursive(local_path, &path_str).await
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::UploadRecursive {
+                local_path: local_path.to_path_buf(),
+                remote_dest: remote_dest.to_string_lossy().into_owned(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn unique_remote_path(&self, dest_dir: &Path, name: &str) -> PathBuf {
-        let dir_str = dest_dir.to_string_lossy().into_owned();
-        let mut guard = self.sftp.lock().await;
-        let first = join_remote_path(&dir_str, name);
-        if !guard.client.exists(&first).await {
-            return PathBuf::from(first);
+        let (reply, rx) = oneshot::channel();
+        if self
+            .sftp_tx
+            .send(SftpCommand::UniqueRemotePath {
+                dest_dir: dest_dir.to_string_lossy().into_owned(),
+                name: name.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return PathBuf::from(join_remote_path(&dest_dir.to_string_lossy(), name));
         }
-        let (stem, ext) = split_stem_ext(name);
-        for idx in 1..10_000u32 {
-            let candidate_name = match ext {
-                Some(e) => format!("{stem} ({idx}).{e}"),
-                None => format!("{stem} ({idx})"),
-            };
-            let candidate = join_remote_path(&dir_str, &candidate_name);
-            if !guard.client.exists(&candidate).await {
-                return PathBuf::from(candidate);
-            }
-        }
-        PathBuf::from(first)
+        rx.await
+            .unwrap_or_else(|_| PathBuf::from(join_remote_path(&dest_dir.to_string_lossy(), name)))
     }
 
     pub async fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        let valid = validate_remote_name(name)?;
-        let dst = join_remote_path(&dir.to_string_lossy(), valid);
-        let mut guard = self.sftp.lock().await;
-        if guard.client.exists(&dst).await {
-            bail!("'{valid}' already exists");
-        }
-        guard.client.touch_empty(&dst).await?;
-        Ok(PathBuf::from(dst))
+        let valid = validate_remote_name(name)?.to_string();
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::CreateFile {
+                dir: dir.to_string_lossy().into_owned(),
+                name: valid,
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn create_dir(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        let valid = validate_remote_name(name)?;
-        let dst = join_remote_path(&dir.to_string_lossy(), valid);
-        let mut guard = self.sftp.lock().await;
-        if guard.client.exists(&dst).await {
-            bail!("'{valid}' already exists");
-        }
-        guard.client.mkdir(&dst).await?;
-        Ok(PathBuf::from(dst))
+        let valid = validate_remote_name(name)?.to_string();
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::CreateDir {
+                dir: dir.to_string_lossy().into_owned(),
+                name: valid,
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn rename_entry(&self, src: &Path, new_name: &str) -> Result<PathBuf> {
-        let valid = validate_remote_name(new_name)?;
-        let parent = src.parent().context("cannot rename root path")?;
-        let dst = join_remote_path(&parent.to_string_lossy(), valid);
-        let src_str = src.to_string_lossy().into_owned();
-        if dst == src_str {
-            return Ok(PathBuf::from(dst));
-        }
-        let mut guard = self.sftp.lock().await;
-        if guard.client.exists(&dst).await {
-            bail!("'{valid}' already exists");
-        }
-        guard.client.rename(&src_str, &dst).await?;
-        Ok(PathBuf::from(dst))
+        let valid = validate_remote_name(new_name)?.to_string();
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::RenameEntry {
+                src: src.to_path_buf(),
+                new_name: valid,
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn delete_entries(&self, targets: &[PathBuf]) -> Result<usize> {
-        let mut guard = self.sftp.lock().await;
-        let mut count = 0;
-        for t in targets {
-            guard.client.remove_recursive(&t.to_string_lossy()).await?;
-            count += 1;
-        }
-        Ok(count)
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::DeleteEntries {
+                targets: targets.to_vec(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn move_remote_entries(&self, sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
-        let mut count = 0;
-        for src in sources {
-            if src.parent() == Some(dest_dir) {
-                continue;
-            }
-            let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let dst = self.unique_remote_path(dest_dir, name).await;
-            let mut guard = self.sftp.lock().await;
-            guard
-                .client
-                .rename(&src.to_string_lossy(), &dst.to_string_lossy())
-                .await?;
-            count += 1;
-        }
-        Ok(count)
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::MoveEntries {
+                sources: sources.to_vec(),
+                dest_dir: dest_dir.to_path_buf(),
+                reply,
+            })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     pub async fn copy_remote_entries(&self, sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
@@ -973,6 +1047,414 @@ impl Drop for SshSession {
     }
 }
 
+fn is_transport_error(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<SftpStatusError>().is_some() {
+        return false;
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("closed")
+        || msg.contains("eof")
+        || msg.contains("broken pipe")
+        || msg.contains("reset by peer")
+        || msg.contains("mismatch")
+        || msg.contains("invalid sftp packet")
+}
+
+async fn run_sftp_actor(
+    mut channel: SftpChannel,
+    reconnect_info: Option<(SshTarget, PathBuf)>,
+    mut rx: mpsc::UnboundedReceiver<SftpCommand>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        if cmd.is_cancelled() {
+            continue;
+        }
+        match cmd {
+            SftpCommand::ResolveInitialDir {
+                expanded,
+                fallback_home,
+                reply,
+            } => {
+                let mut res =
+                    resolve_dir_on_client(&mut channel.client, &expanded, &fallback_home).await;
+                if let Err(ref e) = res
+                    && is_transport_error(e)
+                    && try_reopen_channel(&mut channel, &reconnect_info).await
+                {
+                    res =
+                        resolve_dir_on_client(&mut channel.client, &expanded, &fallback_home).await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::ListEntries {
+                dir,
+                show_hidden,
+                sort_mode,
+                reply,
+            } => {
+                let mut res = list_entries_on_client(
+                    &mut channel.client,
+                    &dir,
+                    show_hidden,
+                    sort_mode,
+                    || reply.is_closed(),
+                )
+                .await;
+                if let Err(ref e) = res
+                    && !reply.is_closed()
+                    && is_transport_error(e)
+                    && try_reopen_channel(&mut channel, &reconnect_info).await
+                {
+                    res = list_entries_on_client(
+                        &mut channel.client,
+                        &dir,
+                        show_hidden,
+                        sort_mode,
+                        || reply.is_closed(),
+                    )
+                    .await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::StatEntry { path, reply } => {
+                let mut res = stat_entry_on_client(&mut channel.client, &path).await;
+                if let Err(ref e) = res
+                    && !reply.is_closed()
+                    && is_transport_error(e)
+                    && try_reopen_channel(&mut channel, &reconnect_info).await
+                {
+                    res = stat_entry_on_client(&mut channel.client, &path).await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::ReadPrefix {
+                path,
+                max_bytes,
+                reply,
+            } => {
+                let mut res = channel
+                    .client
+                    .read_prefix_cancellable(&path, max_bytes, || reply.is_closed())
+                    .await;
+                if let Err(ref e) = res
+                    && !reply.is_closed()
+                    && is_transport_error(e)
+                    && try_reopen_channel(&mut channel, &reconnect_info).await
+                {
+                    res = channel
+                        .client
+                        .read_prefix_cancellable(&path, max_bytes, || reply.is_closed())
+                        .await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::DownloadFile {
+                remote_path,
+                local_path,
+                reply,
+            } => {
+                let mut res = channel
+                    .client
+                    .download_file_cancellable(&remote_path, &local_path, || reply.is_closed())
+                    .await;
+                if let Err(ref e) = res
+                    && !reply.is_closed()
+                    && is_transport_error(e)
+                    && try_reopen_channel(&mut channel, &reconnect_info).await
+                {
+                    res = channel
+                        .client
+                        .download_file_cancellable(&remote_path, &local_path, || reply.is_closed())
+                        .await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::UploadFile {
+                local_path,
+                remote_path,
+                reply,
+            } => {
+                let res = channel.client.upload_file(&local_path, &remote_path).await;
+                if let Err(ref e) = res
+                    && is_transport_error(e)
+                {
+                    let _ = try_reopen_channel(&mut channel, &reconnect_info).await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::DownloadRecursive {
+                remote_path,
+                local_dest,
+                reply,
+            } => {
+                let res = channel
+                    .client
+                    .download_recursive(&remote_path, &local_dest)
+                    .await;
+                if let Err(ref e) = res
+                    && is_transport_error(e)
+                {
+                    let _ = try_reopen_channel(&mut channel, &reconnect_info).await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::UploadRecursive {
+                local_path,
+                remote_dest,
+                reply,
+            } => {
+                let res = channel
+                    .client
+                    .upload_recursive(&local_path, &remote_dest)
+                    .await;
+                if let Err(ref e) = res
+                    && is_transport_error(e)
+                {
+                    let _ = try_reopen_channel(&mut channel, &reconnect_info).await;
+                }
+                let _ = reply.send(res);
+            }
+            SftpCommand::UniqueRemotePath {
+                dest_dir,
+                name,
+                reply,
+            } => {
+                let path =
+                    unique_remote_path_on_client(&mut channel.client, &dest_dir, &name).await;
+                let _ = reply.send(path);
+            }
+            SftpCommand::CreateFile { dir, name, reply } => {
+                let res = async {
+                    let dst = join_remote_path(&dir, &name);
+                    if channel.client.exists(&dst).await {
+                        bail!("'{name}' already exists");
+                    }
+                    channel.client.touch_empty(&dst).await?;
+                    Ok(PathBuf::from(dst))
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            SftpCommand::CreateDir { dir, name, reply } => {
+                let res = async {
+                    let dst = join_remote_path(&dir, &name);
+                    if channel.client.exists(&dst).await {
+                        bail!("'{name}' already exists");
+                    }
+                    channel.client.mkdir(&dst).await?;
+                    Ok(PathBuf::from(dst))
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            SftpCommand::RenameEntry {
+                src,
+                new_name,
+                reply,
+            } => {
+                let res = async {
+                    let parent = src.parent().context("cannot rename root path")?;
+                    let dst = join_remote_path(&parent.to_string_lossy(), &new_name);
+                    let src_str = src.to_string_lossy().into_owned();
+                    if dst == src_str {
+                        return Ok(PathBuf::from(dst));
+                    }
+                    if channel.client.exists(&dst).await {
+                        bail!("'{new_name}' already exists");
+                    }
+                    channel.client.rename(&src_str, &dst).await?;
+                    Ok(PathBuf::from(dst))
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            SftpCommand::DeleteEntries { targets, reply } => {
+                let res = async {
+                    let mut count = 0;
+                    for t in &targets {
+                        channel
+                            .client
+                            .remove_recursive(&t.to_string_lossy())
+                            .await?;
+                        count += 1;
+                    }
+                    Ok(count)
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            SftpCommand::MoveEntries {
+                sources,
+                dest_dir,
+                reply,
+            } => {
+                let res = async {
+                    let mut count = 0;
+                    let dest_str = dest_dir.to_string_lossy().into_owned();
+                    for src in &sources {
+                        if src.parent() == Some(dest_dir.as_path()) {
+                            continue;
+                        }
+                        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let dst =
+                            unique_remote_path_on_client(&mut channel.client, &dest_str, name)
+                                .await;
+                        channel
+                            .client
+                            .rename(&src.to_string_lossy(), &dst.to_string_lossy())
+                            .await?;
+                        count += 1;
+                    }
+                    Ok(count)
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+async fn try_reopen_channel(
+    channel: &mut SftpChannel,
+    reconnect_info: &Option<(SshTarget, PathBuf)>,
+) -> bool {
+    let Some((target, sock)) = reconnect_info else {
+        return false;
+    };
+    if let Ok(fresh) = SshSession::spawn_sftp_channel(target, sock).await {
+        *channel = fresh;
+        true
+    } else {
+        false
+    }
+}
+
+async fn resolve_dir_on_client(
+    client: &mut SftpClient,
+    expanded: &str,
+    fallback_home: &Path,
+) -> Result<PathBuf> {
+    let resolved = client.realpath(expanded).await?;
+    let attrs = client.stat(&resolved).await?;
+    if attrs.is_dir() {
+        Ok(PathBuf::from(resolved))
+    } else {
+        let p = PathBuf::from(&resolved);
+        Ok(p.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fallback_home.to_path_buf()))
+    }
+}
+
+async fn list_entries_on_client<F>(
+    client: &mut SftpClient,
+    dir_str: &str,
+    show_hidden: bool,
+    sort_mode: SortMode,
+    is_cancelled: F,
+) -> Result<Vec<FileEntry>>
+where
+    F: Fn() -> bool,
+{
+    let raw_entries = client
+        .readdir(dir_str)
+        .await
+        .with_context(|| format!("failed to list remote directory {dir_str}"))?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for item in raw_entries {
+        if is_cancelled() {
+            bail!("cancelled");
+        }
+        if !show_hidden && item.name.starts_with('.') {
+            continue;
+        }
+        let full_str = join_remote_path(dir_str, &item.name);
+        let is_symlink = item.attrs.is_symlink();
+        let (symlink_target, effective_attrs) = if is_symlink {
+            let target = client.readlink(&full_str).await.ok().map(PathBuf::from);
+            let eff = client.stat(&full_str).await.unwrap_or(item.attrs);
+            (target, eff)
+        } else {
+            (None, item.attrs)
+        };
+
+        let path = PathBuf::from(&full_str);
+        let is_dir = effective_attrs.is_dir();
+        let kind = FileKind::classify(&path, is_dir);
+        entries.push(FileEntry {
+            path,
+            name: item.name,
+            is_dir,
+            is_symlink,
+            symlink_target,
+            size: effective_attrs.size.unwrap_or(0),
+            dir_size: None,
+            modified: effective_attrs.modified_time(),
+            mode: effective_attrs.permissions.unwrap_or(0o644),
+            kind,
+        });
+    }
+
+    sort_entries(&mut entries, sort_mode);
+    Ok(entries)
+}
+
+async fn stat_entry_on_client(client: &mut SftpClient, remote_path: &Path) -> Result<FileEntry> {
+    let path_str = remote_path.to_string_lossy().into_owned();
+    let lattrs = client.lstat(&path_str).await?;
+    let is_symlink = lattrs.is_symlink();
+    let (symlink_target, eff) = if is_symlink {
+        let target = client.readlink(&path_str).await.ok().map(PathBuf::from);
+        let s = client.stat(&path_str).await.unwrap_or(lattrs);
+        (target, s)
+    } else {
+        (None, lattrs)
+    };
+    let is_dir = eff.is_dir();
+    let name = remote_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_str.clone());
+    Ok(FileEntry {
+        path: remote_path.to_path_buf(),
+        name,
+        is_dir,
+        is_symlink,
+        symlink_target,
+        size: eff.size.unwrap_or(0),
+        dir_size: None,
+        modified: eff.modified_time(),
+        mode: eff.permissions.unwrap_or(0o644),
+        kind: FileKind::classify(remote_path, is_dir),
+    })
+}
+
+async fn unique_remote_path_on_client(
+    client: &mut SftpClient,
+    dir_str: &str,
+    name: &str,
+) -> PathBuf {
+    let first = join_remote_path(dir_str, name);
+    if !client.exists(&first).await {
+        return PathBuf::from(first);
+    }
+    let (stem, ext) = split_stem_ext(name);
+    for idx in 1..10_000u32 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = join_remote_path(dir_str, &candidate_name);
+        if !client.exists(&candidate).await {
+            return PathBuf::from(candidate);
+        }
+    }
+    PathBuf::from(first)
+}
+
 pub fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -1073,5 +1555,83 @@ Host prod
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("hello world"), "'hello world'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[tokio::test]
+    async fn aborting_in_flight_sftp_preview_never_desyncs_session() {
+        let server_bin = [
+            "/usr/lib/openssh/sftp-server",
+            "/usr/libexec/openssh/sftp-server",
+            "/usr/libexec/sftp-server",
+            "/usr/lib/ssh/sftp-server",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file());
+        let Some(server_bin) = server_bin else {
+            return;
+        };
+
+        let mut proc = Command::new(server_bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = proc.stdout.take().unwrap();
+        let stdin = proc.stdin.take().unwrap();
+        let mut client = SftpClient::new(stdout, stdin);
+        assert_eq!(client.init().await.unwrap(), 3);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let big = dir.path().join("big.txt");
+        // Write 1 MiB file so read_prefix requires multiple 64 KiB SFTP chunks.
+        std::fs::write(&big, vec![b'a'; 1024 * 1024]).unwrap();
+
+        let (sftp_tx, sftp_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            run_sftp_actor(
+                SftpChannel {
+                    client,
+                    _child: proc,
+                },
+                None,
+                sftp_rx,
+            )
+            .await;
+        });
+
+        let session = Arc::new(SshSession {
+            id: 999,
+            target: SshTarget {
+                user: None,
+                host: "local-test".to_string(),
+                port: None,
+                initial_path: None,
+            },
+            remote_home: dir.path().to_path_buf(),
+            control_socket: dir.path().join("unused.sock"),
+            cache_dir: dir.path().join("cache"),
+            sftp_tx,
+        });
+
+        // Rapidly start and abort 25 overlapping SFTP requests, simulating fast j/k preview scrolling.
+        for _ in 0..25 {
+            let s = Arc::clone(&session);
+            let p = big.clone();
+            let h = tokio::spawn(async move {
+                let _ = s.read_prefix(&p, 512 * 1024).await;
+            });
+            tokio::task::yield_now().await;
+            h.abort();
+        }
+
+        // Session MUST stay completely synchronized and list the directory cleanly afterward!
+        let entries = session
+            .list_entries(dir.path(), false, SortMode::Name)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "big.txt");
     }
 }

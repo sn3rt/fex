@@ -2123,7 +2123,7 @@ fn spawn_remote_dir_load(
         let entries = sess
             .list_entries(&target_dir, show_hidden, sort_mode)
             .await
-            .map_err(|e| format!("{e}"));
+            .map_err(|e| format!("{e:#}"));
         let parent_entries = if need_parent
             && entries.is_ok()
             && let Some(parent_dir) = target_dir.parent()
