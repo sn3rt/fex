@@ -100,6 +100,345 @@ pub struct DragCommand {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneKind {
+    Parent,
+    List,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    Rounded,
+    Plain,
+    Thick,
+    Double,
+    Sides,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleAlignment {
+    Left,
+    Center,
+    Right,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListColumn {
+    Mark,
+    Icon,
+    Name,
+    Size,
+    Perms,
+    Mtime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListConfig {
+    pub columns: Vec<ListColumn>,
+    pub cursor: String,
+    pub show_symlink_target: bool,
+}
+
+impl Default for ListConfig {
+    fn default() -> Self {
+        Self {
+            columns: vec![
+                ListColumn::Mark,
+                ListColumn::Icon,
+                ListColumn::Name,
+                ListColumn::Size,
+            ],
+            cursor: String::new(),
+            show_symlink_target: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconConfig {
+    pub dir: String,
+    pub symlink: String,
+    pub image: String,
+    pub video: String,
+    pub audio: String,
+    pub archive: String,
+    pub pdf: String,
+    pub executable: String,
+    pub binary: String,
+    pub file: String,
+}
+
+impl Default for IconConfig {
+    fn default() -> Self {
+        Self {
+            dir: "▸ ".to_string(),
+            symlink: "@ ".to_string(),
+            image: "~ ".to_string(),
+            video: "▶ ".to_string(),
+            audio: "♪ ".to_string(),
+            archive: "# ".to_string(),
+            pdf: "▤ ".to_string(),
+            executable: "* ".to_string(),
+            binary: "· ".to_string(),
+            file: "  ".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiConfig {
+    pub panes: Vec<PaneKind>,
+    pub pane_ratios: Option<Vec<u16>>,
+    pub pane_gap: u16,
+    pub padding_x: u16,
+    pub padding_y: u16,
+    pub borders: BorderStyle,
+    pub modal_borders: Option<BorderStyle>,
+    pub titles: TitleAlignment,
+    pub list: ListConfig,
+    pub icons: IconConfig,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            panes: vec![PaneKind::List, PaneKind::Preview],
+            pane_ratios: None,
+            pane_gap: 0,
+            padding_x: 0,
+            padding_y: 0,
+            borders: BorderStyle::Rounded,
+            modal_borders: None,
+            titles: TitleAlignment::Left,
+            list: ListConfig::default(),
+            icons: IconConfig::default(),
+        }
+    }
+}
+
+impl UiConfig {
+    /// Returns the effective modal border style (inherits `borders`, falling back to
+    /// `Rounded` when main panes are borderless or divider-only).
+    pub fn effective_modal_borders(&self) -> BorderStyle {
+        match self.modal_borders.unwrap_or(self.borders) {
+            BorderStyle::None | BorderStyle::Sides => BorderStyle::Rounded,
+            other => other,
+        }
+    }
+
+    /// Computes normalized pane percentage weights matching `self.panes.len()`,
+    /// falling back to `fallback_left_pct` for the default 2-pane layout.
+    pub fn effective_pane_ratios(&self, fallback_left_pct: u16) -> Vec<u16> {
+        let count = self.panes.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            return vec![100];
+        }
+        if let Some(ref ratios) = self.pane_ratios
+            && ratios.len() == count
+        {
+            let sum: u32 = ratios.iter().map(|&r| u32::from(r.max(1))).sum();
+            if sum > 0 {
+                let mut out: Vec<u16> = ratios
+                    .iter()
+                    .map(|&r| ((u32::from(r.max(1)) * 100) / sum).max(5) as u16)
+                    .collect();
+                let cur_sum: u16 = out.iter().copied().sum();
+                if let Some(last) = out.last_mut() {
+                    if cur_sum < 100 {
+                        *last = last.saturating_add(100 - cur_sum);
+                    } else if cur_sum > 100 {
+                        *last = last.saturating_sub(cur_sum - 100).max(5);
+                    }
+                }
+                return out;
+            }
+        }
+        match count {
+            2 => {
+                let left = fallback_left_pct.clamp(15, 85);
+                vec![left, 100u16.saturating_sub(left)]
+            }
+            3 => vec![20, 35, 45],
+            _ => {
+                let each = (100 / count as u16).max(1);
+                let mut out = vec![each; count];
+                let rem = 100u16.saturating_sub(each * count as u16);
+                if let Some(last) = out.last_mut() {
+                    *last += rem;
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarPosition {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarSlotId {
+    HeaderLeft,
+    HeaderCenter,
+    HeaderRight,
+    StatusLeft,
+    StatusCenter,
+    StatusRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticColor {
+    Bg,
+    Fg,
+    Muted,
+    Accent,
+    Border,
+    HeaderBg,
+    ModalBg,
+    SelectedBg,
+    Dir,
+    Symlink,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Pdf,
+    Executable,
+    Error,
+    Success,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeColorRef {
+    Fixed(Color),
+    Semantic(SemanticColor),
+}
+
+impl ThemeColorRef {
+    pub fn resolve(self, theme: &ThemeConfig) -> Color {
+        match self {
+            Self::Fixed(c) => c,
+            Self::Semantic(s) => match s {
+                SemanticColor::Bg => theme.bg.unwrap_or(Color::Reset),
+                SemanticColor::Fg => theme.fg,
+                SemanticColor::Muted => theme.muted,
+                SemanticColor::Accent => theme.accent,
+                SemanticColor::Border => theme.border,
+                SemanticColor::HeaderBg => theme.header_bg,
+                SemanticColor::ModalBg => theme.modal_bg,
+                SemanticColor::SelectedBg => theme.selected_bg,
+                SemanticColor::Dir => theme.dir,
+                SemanticColor::Symlink => theme.symlink,
+                SemanticColor::Image => theme.image,
+                SemanticColor::Video => theme.video,
+                SemanticColor::Audio => theme.audio,
+                SemanticColor::Archive => theme.archive,
+                SemanticColor::Pdf => theme.pdf,
+                SemanticColor::Executable => theme.executable,
+                SemanticColor::Error => theme.error,
+                SemanticColor::Success => theme.success,
+                SemanticColor::Warning => theme.warning,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSegment {
+    pub text: String,
+    pub fg: Option<ThemeColorRef>,
+    pub bg: Option<ThemeColorRef>,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarWidget {
+    Cwd,
+    CwdFull,
+    Filter,
+    Clipboard,
+    Hidden,
+    Sort,
+    Status,
+    Perms,
+    Size,
+    Mtime,
+    Marked,
+    Index,
+    Count,
+    Hints,
+    Name,
+    Kind,
+    SymlinkTarget,
+    Space,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BarItem {
+    Widget(BarWidget),
+    Segment(StyledSegment),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BarSlot {
+    #[default]
+    Default,
+    Empty,
+    Items(Vec<BarItem>),
+    LuaFn(BarSlotId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarConfig {
+    pub show: bool,
+    pub position: BarPosition,
+    pub bg: Option<ThemeColorRef>,
+    pub fg: Option<ThemeColorRef>,
+    pub separator: String,
+    pub left: BarSlot,
+    pub center: BarSlot,
+    pub right: BarSlot,
+}
+
+impl BarConfig {
+    pub fn default_header() -> Self {
+        Self {
+            show: true,
+            position: BarPosition::Top,
+            bg: None,
+            fg: None,
+            separator: " ".to_string(),
+            left: BarSlot::Default,
+            center: BarSlot::Empty,
+            right: BarSlot::Default,
+        }
+    }
+
+    pub fn default_status() -> Self {
+        Self {
+            show: true,
+            position: BarPosition::Bottom,
+            bg: None,
+            fg: None,
+            separator: " ".to_string(),
+            left: BarSlot::Default,
+            center: BarSlot::Empty,
+            right: BarSlot::Default,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub show_hidden: bool,
@@ -117,6 +456,9 @@ pub struct Config {
     pub opener: Option<String>,
     pub preview: PreviewConfig,
     pub theme: ThemeConfig,
+    pub ui: UiConfig,
+    pub header: BarConfig,
+    pub status: BarConfig,
 }
 
 impl Default for Config {
@@ -134,6 +476,9 @@ impl Default for Config {
             opener: None,
             preview: PreviewConfig::default(),
             theme: ThemeConfig::default(),
+            ui: UiConfig::default(),
+            header: BarConfig::default_header(),
+            status: BarConfig::default_status(),
         }
     }
 }
@@ -169,6 +514,9 @@ impl Config {
         self.editor = fresh.editor;
         self.opener = fresh.opener;
         self.preview = fresh.preview;
+        self.ui = fresh.ui;
+        self.header = fresh.header;
+        self.status = fresh.status;
     }
 }
 
@@ -197,6 +545,140 @@ pub fn parse_sort_mode(raw: &str) -> Option<SortMode> {
         "mtime" | "modified" => Some(SortMode::Modified),
         "ext" | "extension" => Some(SortMode::Extension),
         _ => None,
+    }
+}
+
+pub fn parse_pane_kind(raw: &str) -> Option<PaneKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "parent" => Some(PaneKind::Parent),
+        "list" | "files" | "current" => Some(PaneKind::List),
+        "preview" => Some(PaneKind::Preview),
+        _ => None,
+    }
+}
+
+pub fn parse_border_style(raw: &str) -> Option<BorderStyle> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rounded" | "round" => Some(BorderStyle::Rounded),
+        "plain" | "single" | "sharp" => Some(BorderStyle::Plain),
+        "thick" | "heavy" => Some(BorderStyle::Thick),
+        "double" => Some(BorderStyle::Double),
+        "sides" | "divider" | "vertical" => Some(BorderStyle::Sides),
+        "none" | "off" | "borderless" => Some(BorderStyle::None),
+        _ => None,
+    }
+}
+
+pub fn parse_title_alignment(raw: &str) -> Option<TitleAlignment> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(TitleAlignment::Left),
+        "center" | "centre" => Some(TitleAlignment::Center),
+        "right" => Some(TitleAlignment::Right),
+        "none" | "off" | "hidden" | "false" => Some(TitleAlignment::Hidden),
+        _ => None,
+    }
+}
+
+pub fn parse_list_column(raw: &str) -> Option<ListColumn> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mark" | "marks" | "badge" => Some(ListColumn::Mark),
+        "icon" | "glyph" => Some(ListColumn::Icon),
+        "name" | "filename" => Some(ListColumn::Name),
+        "size" => Some(ListColumn::Size),
+        "perms" | "permissions" | "mode" => Some(ListColumn::Perms),
+        "mtime" | "modified" | "date" => Some(ListColumn::Mtime),
+        _ => None,
+    }
+}
+
+pub fn parse_bar_position(raw: &str) -> Option<BarPosition> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top" => Some(BarPosition::Top),
+        "bottom" => Some(BarPosition::Bottom),
+        _ => None,
+    }
+}
+
+pub fn parse_bar_widget(raw: &str) -> Option<BarWidget> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cwd" => Some(BarWidget::Cwd),
+        "cwd_full" | "full_cwd" => Some(BarWidget::CwdFull),
+        "filter" => Some(BarWidget::Filter),
+        "clipboard" | "clip" => Some(BarWidget::Clipboard),
+        "hidden" => Some(BarWidget::Hidden),
+        "sort" => Some(BarWidget::Sort),
+        "status" => Some(BarWidget::Status),
+        "perms" | "permissions" => Some(BarWidget::Perms),
+        "size" => Some(BarWidget::Size),
+        "mtime" | "modified" => Some(BarWidget::Mtime),
+        "marked" => Some(BarWidget::Marked),
+        "index" | "pos" | "position" => Some(BarWidget::Index),
+        "count" => Some(BarWidget::Count),
+        "hints" | "help" => Some(BarWidget::Hints),
+        "name" => Some(BarWidget::Name),
+        "kind" | "type" => Some(BarWidget::Kind),
+        "symlink" | "symlink_target" => Some(BarWidget::SymlinkTarget),
+        "space" | "spacer" => Some(BarWidget::Space),
+        _ => None,
+    }
+}
+
+pub fn parse_semantic_color(raw: &str) -> Option<SemanticColor> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bg" | "background" => Some(SemanticColor::Bg),
+        "fg" | "foreground" => Some(SemanticColor::Fg),
+        "muted" => Some(SemanticColor::Muted),
+        "accent" => Some(SemanticColor::Accent),
+        "border" => Some(SemanticColor::Border),
+        "header_bg" | "bar_bg" | "surface" => Some(SemanticColor::HeaderBg),
+        "modal_bg" => Some(SemanticColor::ModalBg),
+        "selected_bg" | "selection" => Some(SemanticColor::SelectedBg),
+        "dir" => Some(SemanticColor::Dir),
+        "symlink" => Some(SemanticColor::Symlink),
+        "image" => Some(SemanticColor::Image),
+        "video" => Some(SemanticColor::Video),
+        "audio" => Some(SemanticColor::Audio),
+        "archive" => Some(SemanticColor::Archive),
+        "pdf" => Some(SemanticColor::Pdf),
+        "executable" | "exec" => Some(SemanticColor::Executable),
+        "error" => Some(SemanticColor::Error),
+        "success" => Some(SemanticColor::Success),
+        "warning" => Some(SemanticColor::Warning),
+        _ => None,
+    }
+}
+
+pub fn parse_theme_color_ref(raw: &str) -> Option<ThemeColorRef> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("reset") {
+        return Some(ThemeColorRef::Fixed(Color::Reset));
+    }
+    if let Some(sem) = parse_semantic_color(trimmed) {
+        return Some(ThemeColorRef::Semantic(sem));
+    }
+    parse_color(trimmed).map(ThemeColorRef::Fixed)
+}
+
+pub fn color_to_lua_string(color: Color) -> String {
+    match color {
+        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Color::Black => "black".to_string(),
+        Color::Red => "red".to_string(),
+        Color::Green => "green".to_string(),
+        Color::Yellow => "yellow".to_string(),
+        Color::Blue => "blue".to_string(),
+        Color::Magenta => "magenta".to_string(),
+        Color::Cyan => "cyan".to_string(),
+        Color::Gray => "gray".to_string(),
+        Color::DarkGray => "dark_gray".to_string(),
+        Color::LightRed => "light_red".to_string(),
+        Color::LightGreen => "light_green".to_string(),
+        Color::LightYellow => "light_yellow".to_string(),
+        Color::LightBlue => "light_blue".to_string(),
+        Color::LightMagenta => "light_magenta".to_string(),
+        Color::LightCyan => "light_cyan".to_string(),
+        Color::White => "white".to_string(),
+        Color::Reset | Color::Indexed(_) => "none".to_string(),
     }
 }
 
@@ -376,5 +858,43 @@ mod tests {
         assert_eq!(parse_sort_mode("mtime"), Some(SortMode::Modified));
         assert_eq!(parse_sort_mode("ext"), Some(SortMode::Extension));
         assert_eq!(parse_sort_mode("unknown"), None);
+    }
+
+    #[test]
+    fn parses_ui_and_bar_enums_and_ratios() {
+        assert_eq!(parse_pane_kind("parent"), Some(PaneKind::Parent));
+        assert_eq!(parse_pane_kind("files"), Some(PaneKind::List));
+        assert_eq!(parse_pane_kind("preview"), Some(PaneKind::Preview));
+        assert_eq!(parse_border_style("sides"), Some(BorderStyle::Sides));
+        assert_eq!(parse_border_style("borderless"), Some(BorderStyle::None));
+        assert_eq!(
+            parse_title_alignment("center"),
+            Some(TitleAlignment::Center)
+        );
+        assert_eq!(parse_list_column("perms"), Some(ListColumn::Perms));
+        assert_eq!(parse_bar_position("top"), Some(BarPosition::Top));
+        assert_eq!(parse_bar_widget("cwd"), Some(BarWidget::Cwd));
+        assert_eq!(parse_bar_widget("hints"), Some(BarWidget::Hints));
+
+        let theme = ThemeConfig {
+            accent: Color::Rgb(0x7a, 0xa2, 0xf7),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_theme_color_ref("accent").unwrap().resolve(&theme),
+            Color::Rgb(0x7a, 0xa2, 0xf7)
+        );
+        assert_eq!(
+            parse_theme_color_ref("#1a1b26").unwrap().resolve(&theme),
+            Color::Rgb(0x1a, 0x1b, 0x26)
+        );
+        assert_eq!(color_to_lua_string(theme.accent), "#7aa2f7");
+
+        let mut ui = UiConfig::default();
+        assert_eq!(ui.effective_pane_ratios(45), vec![45, 55]);
+        ui.panes = vec![PaneKind::Parent, PaneKind::List, PaneKind::Preview];
+        assert_eq!(ui.effective_pane_ratios(45), vec![20, 35, 45]);
+        ui.pane_ratios = Some(vec![1, 2, 2]);
+        assert_eq!(ui.effective_pane_ratios(45), vec![20, 40, 40]);
     }
 }

@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use ratatui_image::protocol::Protocol;
 
-use crate::config::{Config, DirSizeMode};
+use crate::config::{Config, DirSizeMode, PaneKind};
 use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
 use crate::fs_entry::{FileEntry, FileKind, SortMode, read_dir_entries, sort_entries};
 use crate::ops::Clipboard;
@@ -129,6 +129,8 @@ pub struct App {
     pub cwd: PathBuf,
     pub all_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
+    pub parent_entries: Vec<FileEntry>,
+    pub parent_list_state: ListState,
     pub filter: Option<String>,
     pub list_state: ListState,
     pub dir_history: HashMap<PathBuf, PathBuf>,
@@ -165,6 +167,8 @@ impl App {
             cwd,
             all_entries: Vec::new(),
             entries: Vec::new(),
+            parent_entries: Vec::new(),
+            parent_list_state: ListState::default(),
             filter: None,
             list_state: ListState::default(),
             dir_history: HashMap::new(),
@@ -248,7 +252,32 @@ impl App {
         // Drop stale marks for files that no longer exist on disk.
         self.marked
             .retain(|p| p.exists() || fs::symlink_metadata(p).is_ok());
+        self.refresh_parent_entries();
         Ok(())
+    }
+
+    pub fn refresh_parent_entries(&mut self) {
+        if !self.config.ui.panes.contains(&PaneKind::Parent) {
+            self.parent_entries.clear();
+            self.parent_list_state.select(None);
+            return;
+        }
+        let Some(parent_dir) = self.cwd.parent() else {
+            self.parent_entries.clear();
+            self.parent_list_state.select(None);
+            return;
+        };
+        match read_dir_entries(parent_dir, self.show_hidden, self.sort_mode) {
+            Ok(entries) => {
+                let selected = entries.iter().position(|e| e.path == self.cwd);
+                self.parent_entries = entries;
+                self.parent_list_state.select(selected);
+            }
+            Err(_) => {
+                self.parent_entries.clear();
+                self.parent_list_state.select(None);
+            }
+        }
     }
 
     fn rebuild_visible_entries(

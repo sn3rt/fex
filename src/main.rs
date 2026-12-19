@@ -352,6 +352,8 @@ async fn run_app(
     let mut watch_deadline: Option<Instant> = None;
     let mut cfg_watch_deadline: Option<Instant> = None;
     let mut had_live_video = false;
+    let mut bar_eval = lua.bar_evaluator();
+    let mut last_bar_error: Option<String> = None;
 
     loop {
         let has_live_video = app.video_frame.is_some();
@@ -364,11 +366,24 @@ async fn run_app(
                 .backend_mut()
                 .write_all(kitty_delete_video_seq(is_tmux).as_bytes());
         }
-        let draw_res = terminal.draw(|frame| ui::draw(frame, &mut app)).map(|_| ());
+        let mut draw_bar_err = None;
+        let draw_res = terminal
+            .draw(|frame| {
+                draw_bar_err = ui::draw(frame, &mut app, Some(&bar_eval));
+            })
+            .map(|_| ());
         let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
         let _ = terminal.backend_mut().flush();
         draw_res?;
         had_live_video = has_live_video;
+        if let Some(err) = draw_bar_err {
+            if last_bar_error.as_deref() != Some(err.as_str()) {
+                app.set_error(format!("Lua bar: {err}"));
+                last_bar_error = Some(err);
+            }
+        } else {
+            last_bar_error = None;
+        }
 
         if app.should_quit {
             let _ = channels.video_tx.send(VideoCommand::Stop);
@@ -518,13 +533,16 @@ async fn run_app(
             _ = cfg_watch_sleep => {
                 cfg_watch_deadline = None;
                 match LuaRuntime::reload_safe_settings(&cli_overrides) {
-                    Ok((fresh_cfg, warnings, watch_dirs)) => {
+                    Ok((fresh_cfg, fresh_bar_eval, warnings, watch_dirs)) => {
                         let preview_changed = app.config.preview.syntax_theme
                             != fresh_cfg.preview.syntax_theme
                             || app.config.preview.max_lines != fresh_cfg.preview.max_lines
                             || app.config.preview.max_bytes != fresh_cfg.preview.max_bytes;
 
                         app.config.apply_safe_reload(fresh_cfg);
+                        app.refresh_parent_entries();
+                        bar_eval = fresh_bar_eval;
+                        last_bar_error = None;
                         if let Ok(mut guard) = preview_cfg.write() {
                             *guard = app.config.preview.clone();
                         }

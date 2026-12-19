@@ -10,10 +10,14 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, Table, Value};
 
 use crate::config::{
-    CliOverrides, Config, DragCommand, PreviewConfig, ThemeConfig, default_config_root,
-    executable_on_path, parse_color, parse_dir_size_mode, parse_drop_action, parse_sort_mode,
+    BarConfig, BarItem, BarSlot, BarSlotId, CliOverrides, Config, DragCommand, IconConfig,
+    ListConfig, PreviewConfig, StyledSegment, ThemeConfig, TitleAlignment, UiConfig,
+    color_to_lua_string, default_config_root, executable_on_path, parse_bar_position,
+    parse_bar_widget, parse_border_style, parse_color, parse_dir_size_mode, parse_drop_action,
+    parse_list_column, parse_pane_kind, parse_sort_mode, parse_theme_color_ref,
+    parse_title_alignment,
 };
-use crate::fs_entry::{FileEntry, FileKind};
+use crate::fs_entry::{FileEntry, FileKind, format_permissions, format_time};
 use crate::input::Action;
 
 #[derive(Debug, Clone)]
@@ -41,6 +45,79 @@ pub enum OpenHookOutcome {
         args: Vec<String>,
         terminal: bool,
     },
+}
+
+pub struct BarContext<'a> {
+    pub cwd: &'a Path,
+    pub cwd_short: String,
+    pub filter: Option<&'a str>,
+    pub show_hidden: bool,
+    pub sort_label: &'a str,
+    pub count: usize,
+    pub total_count: usize,
+    pub index: Option<usize>,
+    pub marked_count: usize,
+    pub busy: bool,
+    pub clipboard_mode: Option<&'static str>,
+    pub clipboard_count: usize,
+    pub status_text: Option<&'a str>,
+    pub status_is_error: bool,
+    pub selected: Option<&'a FileEntry>,
+    pub theme: &'a ThemeConfig,
+}
+
+/// Evaluates user-defined Lua bar functions (`fex.header.*` / `fex.status.*`)
+/// inside `pcall`. Cloned from the active or freshly hot-reloaded Lua VM so bar
+/// functions hot-reload safely without touching live `keys`, `openers`, or `on.*` hooks.
+#[derive(Clone)]
+pub struct BarEvaluator {
+    lua: Lua,
+}
+
+impl BarEvaluator {
+    pub fn eval_slot(
+        &self,
+        slot: BarSlotId,
+        ctx: &BarContext<'_>,
+    ) -> std::result::Result<Vec<StyledSegment>, String> {
+        let (bar_key, slot_key) = match slot {
+            BarSlotId::HeaderLeft => ("header", "left"),
+            BarSlotId::HeaderCenter => ("header", "center"),
+            BarSlotId::HeaderRight => ("header", "right"),
+            BarSlotId::StatusLeft => ("status", "left"),
+            BarSlotId::StatusCenter => ("status", "center"),
+            BarSlotId::StatusRight => ("status", "right"),
+        };
+
+        let package: Table = self
+            .lua
+            .globals()
+            .get("package")
+            .map_err(|e| format!("bar lua error: {e}"))?;
+        let loaded: Table = package
+            .get("loaded")
+            .map_err(|e| format!("bar lua error: {e}"))?;
+        let fex: Table = loaded
+            .get("fex")
+            .map_err(|e| format!("bar lua error: {e}"))?;
+        let bar_tbl: Table = fex
+            .get(bar_key)
+            .map_err(|e| format!("bar lua error: {e}"))?;
+        let Value::Function(func) = bar_tbl
+            .get::<Value>(slot_key)
+            .map_err(|e| format!("bar lua error: {e}"))?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let ctx_tbl =
+            build_bar_context_table(&self.lua, ctx).map_err(|e| format!("bar ctx error: {e}"))?;
+        let ret: Value = func
+            .call(ctx_tbl)
+            .map_err(|e| format!("fex.{bar_key}.{slot_key}: {e}"))?;
+
+        parse_bar_fn_return(ret)
+    }
 }
 
 pub struct LuaRuntime {
@@ -88,15 +165,24 @@ impl LuaRuntime {
         Ok((runtime, config))
     }
 
+    pub fn bar_evaluator(&self) -> BarEvaluator {
+        BarEvaluator {
+            lua: self.lua.clone(),
+        }
+    }
+
     /// Evaluates the Lua config in a fresh, isolated VM so `require("palette")` and
-    /// other modules always load the latest files from disk, returning only the parsed
-    /// `Config`, non-fatal warnings, and updated watch directories. The live session's
-    /// registered keys, openers, and `on.*` hooks are never touched or re-registered.
-    pub fn reload_safe_settings(cli: &CliOverrides) -> Result<(Config, Vec<String>, Vec<PathBuf>)> {
+    /// other modules always load the latest files from disk, returning the parsed
+    /// `Config`, a fresh `BarEvaluator`, non-fatal warnings, and updated watch directories.
+    /// The live session's registered keys, openers, and `on.*` hooks are never touched.
+    pub fn reload_safe_settings(
+        cli: &CliOverrides,
+    ) -> Result<(Config, BarEvaluator, Vec<String>, Vec<PathBuf>)> {
         let (temp_runtime, config) = Self::load(cli)?;
         let watch_dirs = temp_runtime.config_watch_dirs(cli);
-        let warnings = temp_runtime.startup_warnings;
-        Ok((config, warnings, watch_dirs))
+        let warnings = temp_runtime.startup_warnings.clone();
+        let bar_eval = temp_runtime.bar_evaluator();
+        Ok((config, bar_eval, warnings, watch_dirs))
     }
 
     /// Computes the real parent directories to watch for config/palette hot-reload.
@@ -153,6 +239,9 @@ impl LuaRuntime {
         fex.set("on", on)?;
         fex.set("keys", keys)?;
         fex.set("openers", openers)?;
+        fex.set("ui", self.lua.create_table()?)?;
+        fex.set("header", self.lua.create_table()?)?;
+        fex.set("status", self.lua.create_table()?)?;
 
         // Host commands that Lua callbacks can invoke to drive fex.
         let cmds_cd = Rc::clone(&self.pending_commands);
@@ -421,6 +510,25 @@ impl LuaRuntime {
         }
         if let Value::Table(theme_tbl) = fex.get::<Value>("theme")? {
             read_theme_config(&theme_tbl, &mut config.theme, &mut self.startup_warnings)?;
+        }
+        if let Value::Table(ui_tbl) = fex.get::<Value>("ui")? {
+            read_ui_config(&ui_tbl, &mut config.ui, &mut self.startup_warnings)?;
+        }
+        if let Value::Table(header_tbl) = fex.get::<Value>("header")? {
+            read_bar_config(
+                &header_tbl,
+                "header",
+                &mut config.header,
+                &mut self.startup_warnings,
+            )?;
+        }
+        if let Value::Table(status_tbl) = fex.get::<Value>("status")? {
+            read_bar_config(
+                &status_tbl,
+                "status",
+                &mut config.status,
+                &mut self.startup_warnings,
+            )?;
         }
 
         Ok(())
@@ -806,6 +914,520 @@ fn read_theme_config(
         }
     }
     Ok(())
+}
+
+fn read_ui_config(tbl: &Table, ui: &mut UiConfig, warnings: &mut Vec<String>) -> Result<()> {
+    if let Value::Table(panes_tbl) = tbl.get::<Value>("panes")? {
+        let mut parsed = Vec::new();
+        for item in panes_tbl.sequence_values::<String>() {
+            match item {
+                Ok(raw) => {
+                    if let Some(kind) = parse_pane_kind(&raw) {
+                        if !parsed.contains(&kind) {
+                            parsed.push(kind);
+                        }
+                    } else {
+                        warnings.push(format!("unknown fex.ui.panes item '{raw}'"));
+                    }
+                }
+                Err(_) => warnings.push("non-string entry in fex.ui.panes".to_string()),
+            }
+        }
+        if !parsed.is_empty() {
+            ui.panes = parsed;
+        }
+    }
+
+    if let Value::Table(ratios_tbl) = tbl.get::<Value>("pane_ratios")? {
+        let ratios: Vec<u16> = ratios_tbl
+            .sequence_values::<i64>()
+            .flatten()
+            .filter(|&n| n > 0)
+            .map(|n| (n as u16).min(1000))
+            .collect();
+        if !ratios.is_empty() {
+            ui.pane_ratios = Some(ratios);
+        }
+    }
+
+    if let Value::Integer(n) = tbl.get::<Value>("pane_gap")?
+        && n >= 0
+    {
+        ui.pane_gap = (n as u16).min(8);
+    }
+
+    match tbl.get::<Value>("padding")? {
+        Value::Integer(n) if n >= 0 => {
+            let p = (n as u16).min(8);
+            ui.padding_x = p;
+            ui.padding_y = p;
+        }
+        Value::Table(pad_tbl) => {
+            if let Value::Integer(x) = pad_tbl.get::<Value>("x")?
+                && x >= 0
+            {
+                ui.padding_x = (x as u16).min(8);
+            }
+            if let Value::Integer(y) = pad_tbl.get::<Value>("y")?
+                && y >= 0
+            {
+                ui.padding_y = (y as u16).min(8);
+            }
+        }
+        _ => {}
+    }
+
+    if let Value::String(s) = tbl.get::<Value>("borders")? {
+        let raw = s.to_str()?;
+        if let Some(b) = parse_border_style(&raw) {
+            ui.borders = b;
+        } else {
+            warnings.push(format!("unknown fex.ui.borders value '{raw}'"));
+        }
+    }
+
+    if let Value::String(s) = tbl.get::<Value>("modal_borders")? {
+        let raw = s.to_str()?;
+        if let Some(b) = parse_border_style(&raw) {
+            ui.modal_borders = Some(b);
+        } else {
+            warnings.push(format!("unknown fex.ui.modal_borders value '{raw}'"));
+        }
+    }
+
+    match tbl.get::<Value>("titles")? {
+        Value::Boolean(true) => ui.titles = TitleAlignment::Left,
+        Value::Boolean(false) => ui.titles = TitleAlignment::Hidden,
+        Value::String(s) => {
+            let raw = s.to_str()?;
+            if let Some(align) = parse_title_alignment(&raw) {
+                ui.titles = align;
+            } else {
+                warnings.push(format!("unknown fex.ui.titles value '{raw}'"));
+            }
+        }
+        _ => {}
+    }
+
+    if let Value::Table(list_tbl) = tbl.get::<Value>("list")? {
+        read_list_config(&list_tbl, &mut ui.list, warnings)?;
+    }
+
+    if let Value::Table(icons_tbl) = tbl.get::<Value>("icons")? {
+        read_icon_config(&icons_tbl, &mut ui.icons)?;
+    }
+
+    Ok(())
+}
+
+fn read_list_config(tbl: &Table, list: &mut ListConfig, warnings: &mut Vec<String>) -> Result<()> {
+    if let Value::Table(cols_tbl) = tbl.get::<Value>("columns")? {
+        let mut parsed = Vec::new();
+        for item in cols_tbl.sequence_values::<String>() {
+            match item {
+                Ok(raw) => {
+                    if let Some(col) = parse_list_column(&raw) {
+                        if !parsed.contains(&col) {
+                            parsed.push(col);
+                        }
+                    } else {
+                        warnings.push(format!("unknown fex.ui.list.columns item '{raw}'"));
+                    }
+                }
+                Err(_) => warnings.push("non-string entry in fex.ui.list.columns".to_string()),
+            }
+        }
+        if !parsed.is_empty() {
+            list.columns = parsed;
+        }
+    }
+
+    if let Value::String(s) = tbl.get::<Value>("cursor")? {
+        list.cursor = s.to_str()?.to_string();
+    }
+
+    if let Value::Boolean(b) = tbl.get::<Value>("show_symlink_target")? {
+        list.show_symlink_target = b;
+    }
+
+    Ok(())
+}
+
+fn read_icon_config(tbl: &Table, icons: &mut IconConfig) -> Result<()> {
+    let fields: [(&str, &mut String); 10] = [
+        ("dir", &mut icons.dir),
+        ("symlink", &mut icons.symlink),
+        ("image", &mut icons.image),
+        ("video", &mut icons.video),
+        ("audio", &mut icons.audio),
+        ("archive", &mut icons.archive),
+        ("pdf", &mut icons.pdf),
+        ("executable", &mut icons.executable),
+        ("binary", &mut icons.binary),
+        ("file", &mut icons.file),
+    ];
+    for (name, slot) in fields {
+        if let Value::String(s) = tbl.get::<Value>(name)? {
+            *slot = s.to_str()?.to_string();
+        }
+    }
+    Ok(())
+}
+
+fn read_bar_config(
+    tbl: &Table,
+    bar_name: &str,
+    bar: &mut BarConfig,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if let Value::Boolean(b) = tbl.get::<Value>("show")? {
+        bar.show = b;
+    }
+
+    if let Value::String(s) = tbl.get::<Value>("position")? {
+        let raw = s.to_str()?;
+        if let Some(pos) = parse_bar_position(&raw) {
+            bar.position = pos;
+        } else {
+            warnings.push(format!("unknown fex.{bar_name}.position value '{raw}'"));
+        }
+    }
+
+    if let Value::String(s) = tbl.get::<Value>("separator")? {
+        bar.separator = s.to_str()?.to_string();
+    }
+
+    if let Value::Table(style_tbl) = tbl.get::<Value>("style")? {
+        if let Value::String(s) = style_tbl.get::<Value>("bg")? {
+            let raw = s.to_str()?;
+            if let Some(c) = parse_theme_color_ref(&raw) {
+                bar.bg = Some(c);
+            } else {
+                warnings.push(format!("invalid fex.{bar_name}.style.bg color '{raw}'"));
+            }
+        }
+        if let Value::String(s) = style_tbl.get::<Value>("fg")? {
+            let raw = s.to_str()?;
+            if let Some(c) = parse_theme_color_ref(&raw) {
+                bar.fg = Some(c);
+            } else {
+                warnings.push(format!("invalid fex.{bar_name}.style.fg color '{raw}'"));
+            }
+        }
+    }
+
+    let (left_id, center_id, right_id) = if bar_name == "header" {
+        (
+            BarSlotId::HeaderLeft,
+            BarSlotId::HeaderCenter,
+            BarSlotId::HeaderRight,
+        )
+    } else {
+        (
+            BarSlotId::StatusLeft,
+            BarSlotId::StatusCenter,
+            BarSlotId::StatusRight,
+        )
+    };
+
+    read_bar_slot(
+        tbl.get::<Value>("left")?,
+        left_id,
+        &format!("fex.{bar_name}.left"),
+        &mut bar.left,
+        warnings,
+    )?;
+    read_bar_slot(
+        tbl.get::<Value>("center")?,
+        center_id,
+        &format!("fex.{bar_name}.center"),
+        &mut bar.center,
+        warnings,
+    )?;
+    read_bar_slot(
+        tbl.get::<Value>("right")?,
+        right_id,
+        &format!("fex.{bar_name}.right"),
+        &mut bar.right,
+        warnings,
+    )?;
+
+    Ok(())
+}
+
+fn read_bar_slot(
+    value: Value,
+    slot_id: BarSlotId,
+    label: &str,
+    out: &mut BarSlot,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    match value {
+        Value::Nil => {}
+        Value::Boolean(false) => *out = BarSlot::Empty,
+        Value::Boolean(true) => *out = BarSlot::Default,
+        Value::Function(_) => *out = BarSlot::LuaFn(slot_id),
+        Value::String(s) => {
+            let raw = s.to_str()?.to_string();
+            if let Some(w) = parse_bar_widget(&raw) {
+                *out = BarSlot::Items(vec![BarItem::Widget(w)]);
+            } else {
+                *out = BarSlot::Items(vec![BarItem::Segment(StyledSegment {
+                    text: raw,
+                    fg: None,
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                })]);
+            }
+        }
+        Value::Table(tbl) => {
+            // Single styled segment table `{ text = ... }` or sequence of widgets/segments.
+            if matches!(tbl.get::<Value>("text")?, Value::String(_)) {
+                let seg = parse_styled_segment_table(&tbl, Some(label), warnings)?;
+                *out = BarSlot::Items(vec![BarItem::Segment(seg)]);
+                return Ok(());
+            }
+            let mut items = Vec::new();
+            for entry in tbl.sequence_values::<Value>() {
+                match entry? {
+                    Value::String(s) => {
+                        let raw = s.to_str()?.to_string();
+                        if let Some(w) = parse_bar_widget(&raw) {
+                            items.push(BarItem::Widget(w));
+                        } else {
+                            items.push(BarItem::Segment(StyledSegment {
+                                text: raw,
+                                fg: None,
+                                bg: None,
+                                bold: false,
+                                italic: false,
+                                dim: false,
+                            }));
+                        }
+                    }
+                    Value::Table(seg_tbl) => {
+                        if let Ok(Value::String(w)) = seg_tbl.get::<Value>("widget") {
+                            let raw = w.to_str()?;
+                            if let Some(widget) = parse_bar_widget(&raw) {
+                                items.push(BarItem::Widget(widget));
+                            } else {
+                                warnings.push(format!("unknown widget '{raw}' in {label}"));
+                            }
+                        } else {
+                            let seg = parse_styled_segment_table(&seg_tbl, Some(label), warnings)?;
+                            if !seg.text.is_empty() {
+                                items.push(BarItem::Segment(seg));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if items.is_empty() {
+                *out = BarSlot::Empty;
+            } else {
+                *out = BarSlot::Items(items);
+            }
+        }
+        _ => warnings.push(format!("unsupported value for {label}")),
+    }
+    Ok(())
+}
+
+fn parse_styled_segment_table(
+    tbl: &Table,
+    label: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<StyledSegment> {
+    let text = match tbl.get::<Value>("text")? {
+        Value::String(s) => s.to_str()?.to_string(),
+        _ => String::new(),
+    };
+    let fg = match tbl.get::<Value>("fg")? {
+        Value::String(s) => {
+            let raw = s.to_str()?;
+            let parsed = parse_theme_color_ref(&raw);
+            if parsed.is_none()
+                && let Some(lbl) = label
+            {
+                warnings.push(format!("invalid fg color '{raw}' in {lbl}"));
+            }
+            parsed
+        }
+        _ => None,
+    };
+    let bg = match tbl.get::<Value>("bg")? {
+        Value::String(s) => {
+            let raw = s.to_str()?;
+            let parsed = parse_theme_color_ref(&raw);
+            if parsed.is_none()
+                && let Some(lbl) = label
+            {
+                warnings.push(format!("invalid bg color '{raw}' in {lbl}"));
+            }
+            parsed
+        }
+        _ => None,
+    };
+    let bold = matches!(tbl.get::<Value>("bold")?, Value::Boolean(true));
+    let italic = matches!(tbl.get::<Value>("italic")?, Value::Boolean(true));
+    let dim = matches!(tbl.get::<Value>("dim")?, Value::Boolean(true));
+    Ok(StyledSegment {
+        text,
+        fg,
+        bg,
+        bold,
+        italic,
+        dim,
+    })
+}
+
+fn build_bar_context_table(lua: &Lua, ctx: &BarContext<'_>) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set("cwd", ctx.cwd.to_string_lossy().into_owned())?;
+    tbl.set("cwd_short", ctx.cwd_short.clone())?;
+    if let Some(q) = ctx.filter {
+        tbl.set("filter", q)?;
+    }
+    tbl.set("show_hidden", ctx.show_hidden)?;
+    tbl.set("sort", ctx.sort_label)?;
+    tbl.set("count", ctx.count)?;
+    tbl.set("total_count", ctx.total_count)?;
+    let index_label = match ctx.index {
+        Some(i) => {
+            tbl.set("index", i + 1)?;
+            format!("{}/{}", i + 1, ctx.count)
+        }
+        None => "0/0".to_string(),
+    };
+    tbl.set("index_label", index_label)?;
+    tbl.set("marked_count", ctx.marked_count)?;
+    tbl.set("busy", ctx.busy)?;
+
+    if let Some(mode) = ctx.clipboard_mode
+        && ctx.clipboard_count > 0
+    {
+        let clip_tbl = lua.create_table()?;
+        clip_tbl.set("mode", mode)?;
+        clip_tbl.set("count", ctx.clipboard_count)?;
+        tbl.set("clipboard", clip_tbl)?;
+    }
+
+    if let Some(text) = ctx.status_text {
+        let st_tbl = lua.create_table()?;
+        st_tbl.set("text", text)?;
+        st_tbl.set("is_error", ctx.status_is_error)?;
+        tbl.set("status", st_tbl)?;
+    }
+
+    if let Some(entry) = ctx.selected {
+        let sel = lua.create_table()?;
+        sel.set("path", entry.path.to_string_lossy().into_owned())?;
+        sel.set("name", entry.name.clone())?;
+        sel.set("kind", entry.kind.label().to_ascii_lowercase())?;
+        sel.set("is_dir", entry.is_dir)?;
+        sel.set("is_symlink", entry.is_symlink)?;
+        if let Some(ref target) = entry.symlink_target {
+            sel.set("symlink_target", target.to_string_lossy().into_owned())?;
+        }
+        sel.set("size", entry.size)?;
+        sel.set("size_human", entry.display_size())?;
+        sel.set(
+            "perms",
+            format_permissions(entry.mode, entry.is_dir, entry.is_symlink),
+        )?;
+        sel.set("mtime", format_time(entry.modified))?;
+        if let Some(ext) = entry.path.extension().and_then(|e| e.to_str()) {
+            sel.set("ext", ext.to_ascii_lowercase())?;
+        }
+        tbl.set("selected", sel)?;
+    }
+
+    let theme_tbl = lua.create_table()?;
+    theme_tbl.set(
+        "bg",
+        ctx.theme
+            .bg
+            .map(color_to_lua_string)
+            .unwrap_or_else(|| "none".to_string()),
+    )?;
+    theme_tbl.set("fg", color_to_lua_string(ctx.theme.fg))?;
+    theme_tbl.set("muted", color_to_lua_string(ctx.theme.muted))?;
+    theme_tbl.set("accent", color_to_lua_string(ctx.theme.accent))?;
+    theme_tbl.set("border", color_to_lua_string(ctx.theme.border))?;
+    theme_tbl.set("header_bg", color_to_lua_string(ctx.theme.header_bg))?;
+    theme_tbl.set("modal_bg", color_to_lua_string(ctx.theme.modal_bg))?;
+    theme_tbl.set("selected_bg", color_to_lua_string(ctx.theme.selected_bg))?;
+    theme_tbl.set("dir", color_to_lua_string(ctx.theme.dir))?;
+    theme_tbl.set("symlink", color_to_lua_string(ctx.theme.symlink))?;
+    theme_tbl.set("image", color_to_lua_string(ctx.theme.image))?;
+    theme_tbl.set("video", color_to_lua_string(ctx.theme.video))?;
+    theme_tbl.set("audio", color_to_lua_string(ctx.theme.audio))?;
+    theme_tbl.set("archive", color_to_lua_string(ctx.theme.archive))?;
+    theme_tbl.set("pdf", color_to_lua_string(ctx.theme.pdf))?;
+    theme_tbl.set("executable", color_to_lua_string(ctx.theme.executable))?;
+    theme_tbl.set("error", color_to_lua_string(ctx.theme.error))?;
+    theme_tbl.set("success", color_to_lua_string(ctx.theme.success))?;
+    theme_tbl.set("warning", color_to_lua_string(ctx.theme.warning))?;
+    tbl.set("theme", theme_tbl)?;
+
+    Ok(tbl)
+}
+
+fn parse_bar_fn_return(val: Value) -> std::result::Result<Vec<StyledSegment>, String> {
+    let mut dummy_warnings = Vec::new();
+    match val {
+        Value::Nil => Ok(Vec::new()),
+        Value::String(s) => Ok(vec![StyledSegment {
+            text: s.to_str().map_err(|e| e.to_string())?.to_string(),
+            fg: None,
+            bg: None,
+            bold: false,
+            italic: false,
+            dim: false,
+        }]),
+        Value::Table(tbl) => {
+            if matches!(tbl.get::<Value>("text"), Ok(Value::String(_))) {
+                let seg = parse_styled_segment_table(&tbl, None, &mut dummy_warnings)
+                    .map_err(|e| e.to_string())?;
+                return Ok(if seg.text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![seg]
+                });
+            }
+            let mut out = Vec::new();
+            for item in tbl.sequence_values::<Value>() {
+                match item.map_err(|e| e.to_string())? {
+                    Value::String(s) => {
+                        let text = s.to_str().map_err(|e| e.to_string())?.to_string();
+                        if !text.is_empty() {
+                            out.push(StyledSegment {
+                                text,
+                                fg: None,
+                                bg: None,
+                                bold: false,
+                                italic: false,
+                                dim: false,
+                            });
+                        }
+                    }
+                    Value::Table(seg_tbl) => {
+                        let seg = parse_styled_segment_table(&seg_tbl, None, &mut dummy_warnings)
+                            .map_err(|e| e.to_string())?;
+                        if !seg.text.is_empty() {
+                            out.push(seg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 fn collect_real_watch_dirs(root: &Path, out: &mut Vec<PathBuf>) {
@@ -1404,7 +2026,7 @@ end)
         .unwrap();
         fs::rename(&tmp, &palette).unwrap();
 
-        let (fresh_cfg, warnings, _) = LuaRuntime::reload_safe_settings(&cli).unwrap();
+        let (fresh_cfg, _bar_eval, warnings, _) = LuaRuntime::reload_safe_settings(&cli).unwrap();
         assert!(warnings.is_empty());
         cfg.apply_safe_reload(fresh_cfg);
 
@@ -1480,5 +2102,120 @@ fex.drag_cmd = { command = "ripdrag", args = { "-a", "-x" } }
                 args: vec!["-a".to_string(), "-x".to_string()],
             })
         );
+    }
+
+    #[test]
+    fn parses_ui_layout_and_evaluates_custom_bar_functions_with_hot_reload() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r##"
+local fex = require("fex")
+fex.theme = { accent = "#7aa2f7" }
+fex.ui = {
+  panes = { "parent", "list", "preview" },
+  pane_ratios = { 20, 35, 45 },
+  pane_gap = 1,
+  padding = { x = 1, y = 0 },
+  borders = "sides",
+  titles = "center",
+  list = {
+    columns = { "mark", "icon", "name", "perms", "size" },
+    cursor = "▌ ",
+    show_symlink_target = false,
+  },
+  icons = { dir = "D " },
+}
+fex.header.show = false
+fex.status.position = "bottom"
+fex.status.separator = " | "
+fex.status.left = {
+  { text = " FEX ", bg = "accent", fg = "bg", bold = true },
+  "cwd",
+}
+fex.status.right = function(ctx)
+  return {
+    { text = " " .. ctx.cwd_short .. " ", fg = ctx.theme.accent, bold = true },
+    { text = ctx.index_label },
+  }
+end
+fex.status.center = function()
+  error("boom in center bar")
+end
+"##,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init.clone()),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
+        assert_eq!(
+            cfg.ui.panes,
+            vec![
+                crate::config::PaneKind::Parent,
+                crate::config::PaneKind::List,
+                crate::config::PaneKind::Preview
+            ]
+        );
+        assert_eq!(cfg.ui.pane_gap, 1);
+        assert_eq!(cfg.ui.padding_x, 1);
+        assert_eq!(cfg.ui.borders, crate::config::BorderStyle::Sides);
+        assert_eq!(cfg.ui.titles, TitleAlignment::Center);
+        assert_eq!(cfg.ui.list.cursor, "▌ ");
+        assert!(!cfg.ui.list.show_symlink_target);
+        assert_eq!(cfg.ui.icons.dir, "D ");
+        assert!(!cfg.header.show);
+        assert_eq!(cfg.status.separator, " | ");
+        assert_eq!(cfg.status.right, BarSlot::LuaFn(BarSlotId::StatusRight));
+
+        let bar_eval = rt.bar_evaluator();
+        let ctx = BarContext {
+            cwd: Path::new("/tmp/demo"),
+            cwd_short: "/tmp/demo".to_string(),
+            filter: None,
+            show_hidden: false,
+            sort_label: "name",
+            count: 5,
+            total_count: 5,
+            index: Some(1),
+            marked_count: 0,
+            busy: false,
+            clipboard_mode: None,
+            clipboard_count: 0,
+            status_text: None,
+            status_is_error: false,
+            selected: None,
+            theme: &cfg.theme,
+        };
+        let segs = bar_eval.eval_slot(BarSlotId::StatusRight, &ctx).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, " /tmp/demo ");
+        assert_eq!(segs[1].text, "2/5");
+
+        // Error in a bar function is isolated via pcall and returned cleanly as Err.
+        let err = bar_eval
+            .eval_slot(BarSlotId::StatusCenter, &ctx)
+            .unwrap_err();
+        assert!(err.contains("boom in center bar"));
+
+        // Hot-reload swaps the bar evaluator too.
+        fs::write(
+            &init,
+            r#"
+local fex = require("fex")
+fex.status.right = function() return { { text = "reloaded" } } end
+"#,
+        )
+        .unwrap();
+        let (_fresh_cfg, fresh_eval, warnings, _) = LuaRuntime::reload_safe_settings(&cli).unwrap();
+        assert!(warnings.is_empty());
+        let segs2 = fresh_eval.eval_slot(BarSlotId::StatusRight, &ctx).unwrap();
+        assert_eq!(segs2.len(), 1);
+        assert_eq!(segs2[0].text, "reloaded");
     }
 }

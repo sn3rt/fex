@@ -114,6 +114,27 @@ fex.theme = {
   border = "#505f73",
 }
 
+-- Layout, borders, icons & custom bars (hot-reloaded live on save)
+fex.ui = {
+  panes = { "parent", "list", "preview" }, -- default: { "list", "preview" }
+  pane_ratios = { 20, 35, 45 },
+  pane_gap = 1,
+  padding = { x = 0, y = 0 },
+  borders = "sides",                       -- "rounded" | "plain" | "thick" | "double" | "sides" | "none"
+  titles = false,                          -- "left" | "center" | "right" | false
+  list = {
+    columns = { "mark", "icon", "name", "size" }, -- also: "perms", "mtime"
+    cursor = "▌ ",
+  },
+}
+fex.header.show = false
+fex.status.left = { { text = " FEX ", bg = "accent", fg = "bg", bold = true }, "cwd", "filter" }
+fex.status.right = function(ctx)
+  return {
+    { text = " " .. ctx.index_label .. " ", bg = ctx.theme.selected_bg, fg = ctx.theme.fg },
+  }
+end
+
 -- Keyed bindings & openers (idempotent: reassigning replaces)
 fex.keys["f4"] = "toggle_hidden"
 fex.keys["alt-p"] = function() fex.cd("~/Projects") end

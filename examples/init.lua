@@ -57,6 +57,48 @@ fex.theme = {
   warning = "#f9e2af",
 }
 
+-- Layout, borders, icons, list columns & bars (all hot-reloaded live on save!)
+-- Anything you omit keeps fex's default 2-pane rounded layout.
+fex.ui = {
+  panes = { "list", "preview" },                 -- or { "parent", "list", "preview" }, { "preview", "list" }, { "list" }
+  -- pane_ratios = { 20, 35, 45 },               -- matches panes count; 2-pane also honors fex.pane_ratio
+  pane_gap = 0,                                  -- horizontal gap between panes (cells)
+  padding = { x = 0, y = 0 },                    -- outer TUI margin
+  borders = "rounded",                           -- "rounded" | "plain" | "thick" | "double" | "sides" | "none"
+  -- modal_borders = "rounded",                  -- defaults to borders ("rounded" when borders is "none"/"sides")
+  titles = "left",                               -- "left" | "center" | "right" | false
+  list = {
+    columns = { "mark", "icon", "name", "size" }, -- also supports "perms", "mtime"
+    cursor = "",                                 -- e.g. "▌ " for a selection bar
+    show_symlink_target = true,
+  },
+  -- icons = {                                   -- swap in Nerd Font or minimal icons
+  --   dir = "󰉋 ", image = "󰈟 ", video = "󰕧 ", audio = "󰈣 ",
+  --   archive = "󰀼 ", pdf = "󰈦 ", executable = "󰆍 ", symlink = "󰌷 ",
+  --   binary = "󰈔 ", file = "󰈙 ",
+  -- },
+}
+
+-- Header & status bars: hide/move/stack bars, use built-in widget names, styled pills,
+-- or a krax-style `function(ctx)` returning `{ { text = ..., fg = ..., bg = ..., bold = true }, ... }`.
+-- Built-in widgets: "cwd", "cwd_full", "filter", "clipboard", "hidden", "sort", "status",
+--   "perms", "size", "mtime", "marked", "index", "count", "hints", "name", "kind", "symlink", "space"
+-- fex.header.show = false
+-- fex.status.position = "bottom"
+-- fex.status.style = { bg = "header_bg", fg = "fg" }
+-- fex.status.separator = " "
+-- fex.status.left = {
+--   { text = " FEX ", bg = "accent", fg = "bg", bold = true },
+--   "cwd",
+--   "filter",
+-- }
+-- fex.status.right = function(ctx)
+--   return {
+--     { text = " " .. (ctx.selected and ctx.selected.perms or "") .. " ", fg = ctx.theme.muted },
+--     { text = " " .. ctx.index_label .. " ", bg = ctx.theme.selected_bg, fg = ctx.theme.fg, bold = true },
+--   }
+-- end
+
 -- Keyed bindings (Rule 2: idempotent map; later assignment replaces earlier)
 -- Built-in action names include: "toggle_hidden", "cycle_sort", "filter", "fuzzy_find",
 -- "copy_path", "subshell", "calc_dir_sizes", "enter", "open", "parent", "refresh", "help", "quit"
