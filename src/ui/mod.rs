@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui_image::{Image, Resize, StatefulImage};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, FuzzyState, InputMode, PreviewState};
+use crate::app::{App, FuzzyState, InputMode, PreviewState, SshPickerEntry, SshPickerState};
 use crate::config::lua_runtime::{BarContext, BarEvaluator};
 use crate::config::{
     BarItem, BarPosition, BarSlot, BarWidget, BorderStyle, IconConfig, ListColumn, PaneKind,
@@ -139,6 +139,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
             render_prompt(frame, kind.title(), prompt, &theme, modal_border)
         }
         InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state, &theme, modal_border),
+        InputMode::SshConnect(state) => render_ssh_modal(frame, state, &theme, modal_border),
         InputMode::Help => render_help_modal(frame, &theme, modal_border),
     }
 
@@ -337,7 +338,9 @@ fn render_configured_bar(
 
     let ctx = BarContext {
         cwd: &app.cwd,
-        cwd_short: abbreviate_home(&app.cwd),
+        cwd_short: app.display_cwd(),
+        remote_host: app.remote.as_ref().map(|s| s.target.host.as_str()),
+        remote_target: app.remote.as_ref().map(|s| s.display_label()),
         filter: app.filter.as_deref(),
         show_hidden: app.show_hidden,
         sort_label: app.sort_mode.label(),
@@ -506,17 +509,29 @@ fn render_bar_widget<'a>(widget: BarWidget, app: &App) -> Vec<Span<'a>> {
     let theme = &app.config.theme;
     match widget {
         BarWidget::Cwd => vec![Span::styled(
-            abbreviate_home(&app.cwd),
+            app.display_cwd(),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )],
         BarWidget::CwdFull => vec![Span::styled(
-            app.cwd.to_string_lossy().into_owned(),
+            match &app.remote {
+                Some(sess) => format!("{}:{}", sess.display_label(), app.cwd.display()),
+                None => app.cwd.to_string_lossy().into_owned(),
+            },
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )],
+        BarWidget::Remote => match &app.remote {
+            Some(sess) => vec![Span::styled(
+                format!("[ssh: {}]", sess.display_label()),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            None => Vec::new(),
+        },
         BarWidget::Filter => match app.filter {
             Some(ref q) => vec![Span::styled(
                 format!("[filter: {q}]"),
@@ -768,8 +783,17 @@ fn compose_bar_line<'a>(
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let cwd_str = abbreviate_home(&app.cwd);
+    let cwd_str = app.display_cwd();
     let mut right_parts: Vec<Span> = Vec::new();
+
+    if let Some(ref sess) = app.remote {
+        right_parts.push(Span::styled(
+            format!(" [ssh: {}]", sess.display_label()),
+            Style::default()
+                .fg(app.config.theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if let Some(ref query) = app.filter {
         right_parts.push(Span::styled(
@@ -850,7 +874,9 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usiz
     let inner_width = block.inner(area).width as usize;
 
     if app.entries.is_empty() {
-        let msg = if app.filter.is_some() {
+        let msg = if app.remote_loading {
+            " Loading remote directory..."
+        } else if app.filter.is_some() {
             " (no matching files — press Esc to clear filter)"
         } else {
             " (empty directory)"
@@ -891,7 +917,9 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usiz
             let build_col = |col: ListColumn| -> Span<'static> {
                 match col {
                     ListColumn::Mark => match &app.clipboard {
-                        Some(clip) if clip.contains(&entry.path) => {
+                        Some(clip)
+                            if clip.contains_in_scope(&entry.path, app.current_remote_id()) =>
+                        {
                             if clip.is_cut() {
                                 Span::styled("X ", Style::default().fg(theme.warning))
                             } else {
@@ -1770,6 +1798,112 @@ fn render_fuzzy_modal(
     frame.render_widget(footer, chunks[2]);
 }
 
+fn render_ssh_modal(
+    frame: &mut Frame,
+    state: &SshPickerState,
+    theme: &ThemeConfig,
+    border_type: BorderType,
+) {
+    let area = centered_rect(68, 62, frame.area());
+    frame.render_widget(Clear, area);
+
+    let title = match &state.connected_label {
+        Some(label) => format!(" SSH Remote (connected: {label}) "),
+        None => " SSH Remote — Connect ".to_string(),
+    };
+    let outer_block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
+
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+
+    if inner.height < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let (before, after) = state.prompt.split_at_cursor();
+    let placeholder = if state.prompt.as_str().is_empty() {
+        "user@host[:/path] or filter ~/.ssh/config"
+    } else {
+        ""
+    };
+    let query_line = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " ssh:// ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("▏", Style::default().fg(theme.accent)),
+        Span::styled(after.to_string(), Style::default().fg(theme.fg)),
+        Span::styled(placeholder, Style::default().fg(theme.muted)),
+    ]));
+    frame.render_widget(query_line, chunks[0]);
+
+    let list_height = chunks[1].height as usize;
+    if state.items.is_empty() {
+        let msg = if state.prompt.as_str().trim().is_empty() {
+            " Type user@host (or host alias) and press Enter to connect"
+        } else {
+            " Press Enter to connect to typed target"
+        };
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            chunks[1],
+        );
+    } else {
+        let scroll_offset = state.selected.saturating_sub(list_height.saturating_sub(1));
+        let items: Vec<ListItem> = state
+            .items
+            .iter()
+            .enumerate()
+            .skip(scroll_offset)
+            .take(list_height)
+            .map(|(idx, entry)| {
+                let is_sel = idx == state.selected;
+                let (label, base_color) = match entry {
+                    SshPickerEntry::Disconnect(host) => (
+                        format!("Disconnect from {host} (return to local)"),
+                        theme.warning,
+                    ),
+                    SshPickerEntry::Host(host) => (host.clone(), theme.fg),
+                };
+                let style = if is_sel {
+                    Style::default()
+                        .fg(base_color)
+                        .bg(theme.selected_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(base_color)
+                };
+                let marker = if is_sel { " ▸ " } else { "   " };
+                ListItem::new(Line::from(Span::styled(format!("{marker}{label}"), style)))
+            })
+            .collect();
+        frame.render_widget(List::new(items), chunks[1]);
+    }
+
+    let footer = Paragraph::new(Span::styled(
+        " [Enter] Connect / Disconnect   [Up/Down] Select   [Esc] Close",
+        Style::default().fg(theme.muted),
+    ));
+    frame.render_widget(footer, chunks[2]);
+}
+
 fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: BorderType) {
     let area = centered_rect(72, 82, frame.area());
     frame.render_widget(Clear, area);
@@ -1787,6 +1921,7 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: Border
         ("P", "Play / pause inline video preview"),
         (".", "Toggle hidden files"),
         ("s", "Cycle sort mode (name, size, mtime, ext)"),
+        ("S", "Connect / disconnect SSH remote host"),
         ("Space / v", "Toggle mark / clear marks"),
         ("y / x / p", "Copy (yank) / cut / paste"),
         ("Y", "Copy selected or marked path(s) to clipboard"),
@@ -2016,6 +2151,16 @@ mod tests {
             .unwrap();
 
         app.mode = InputMode::ConfirmDrop(vec![dir.path().join("hello.rs")]);
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+
+        app.mode = InputMode::SshConnect(Box::new(SshPickerState::new(
+            vec!["prod".to_string(), "staging".to_string()],
+            None,
+        )));
         terminal
             .draw(|f| {
                 draw(f, &mut app, None);

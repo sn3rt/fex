@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use image::{DynamicImage, RgbImage, RgbaImage};
 use ratatui::layout::Size;
 use ratatui_image::Resize;
@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::config::{PreviewConfig, executable_on_path};
+use crate::remote::SshSession;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -32,9 +33,13 @@ pub fn kitty_delete_video_seq(is_tmux: bool) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum VideoCommand {
-    Start { generation: u64, path: PathBuf },
+    Start {
+        generation: u64,
+        path: PathBuf,
+        remote: Option<Arc<SshSession>>,
+    },
     Stop,
 }
 
@@ -81,7 +86,11 @@ pub fn spawn_video_player(
 
             match latest {
                 VideoCommand::Stop => {}
-                VideoCommand::Start { generation, path } => {
+                VideoCommand::Start {
+                    generation,
+                    path,
+                    remote,
+                } => {
                     if !executable_on_path("ffmpeg") {
                         continue;
                     }
@@ -97,6 +106,7 @@ pub fn spawn_video_player(
                         let _ = stream_video_frames(
                             generation,
                             path,
+                            remote,
                             picker_clone,
                             cfg_clone,
                             size_clone,
@@ -119,6 +129,7 @@ pub fn spawn_video_player(
 async fn stream_video_frames(
     generation: u64,
     path: PathBuf,
+    remote: Option<Arc<SshSession>>,
     picker: Picker,
     cfg: PreviewConfig,
     render_size: Arc<AtomicU32>,
@@ -135,28 +146,64 @@ async fn stream_video_frames(
             "fps={fps},scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
         );
 
-        let mut child = Command::new("ffmpeg")
-            .args(["-v", "error", "-re", "-stream_loop", "-1", "-i"])
-            .arg(&path)
-            .args([
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                &vf,
-                "-pix_fmt",
-                "rgb24",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "ppm",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut ssh_feeder: Option<tokio::process::Child> = None;
+        let mut child = if let Some(ref session) = remote {
+            let mut cat_child = session.spawn_cat_stream(&path)?;
+            let cat_stdout = cat_child
+                .stdout
+                .take()
+                .context("failed to capture ssh cat stdout")?;
+            let std_in: Stdio = cat_stdout.try_into()?;
+            ssh_feeder = Some(cat_child);
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-re",
+                    "-i",
+                    "pipe:0",
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-vf",
+                    &vf,
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "ppm",
+                    "-",
+                ])
+                .stdin(std_in)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?
+        } else {
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-re", "-stream_loop", "-1", "-i"])
+                .arg(&path)
+                .args([
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-vf",
+                    &vf,
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "ppm",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?
+        };
 
         let Some(stdout) = child.stdout.take() else {
             bail!("failed to capture ffmpeg stdout");
@@ -188,11 +235,17 @@ async fn stream_video_frames(
                     .is_err()
             {
                 let _ = child.kill().await;
+                if let Some(mut feeder) = ssh_feeder {
+                    let _ = feeder.kill().await;
+                }
                 return Ok(());
             }
         }
 
         let _ = child.kill().await;
+        if let Some(mut feeder) = ssh_feeder {
+            let _ = feeder.kill().await;
+        }
         if !resized {
             break;
         }
@@ -460,6 +513,7 @@ mod tests {
         tx.send(VideoCommand::Start {
             generation: 7,
             path: video_path,
+            remote: None,
         })
         .unwrap();
 

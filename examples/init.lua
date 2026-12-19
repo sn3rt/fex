@@ -32,6 +32,15 @@ fex.preview = {
   video_max_width = 1280,
 }
 
+-- Remote SSH / SFTP browsing (zero remote install required; uses system OpenSSH)
+fex.ssh = {
+  hosts = {},                           -- extra hosts beyond ~/.ssh/config
+  max_preview_bytes = 20 * 1024 * 1024, -- 20 MiB cap for media/archive download previews
+  video_autoplay = false,               -- press P on a remote video to stream live over SSH
+  edit_mode = "local",                  -- "local" (download -> local $EDITOR -> auto-upload) or "remote"
+  control_persist = 60,                 -- seconds OpenSSH ControlMaster stays warm
+}
+
 -- Theme colors (hot-reloaded automatically when init.lua or lua/palette.lua changes!)
 -- Optional: load a generated palette from ~/.config/fex/lua/palette.lua:
 --   local ok, p = pcall(require, "palette")

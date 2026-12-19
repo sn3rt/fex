@@ -8,6 +8,7 @@ mod input;
 mod ops;
 mod preview;
 mod prompt;
+mod remote;
 mod search;
 mod ui;
 mod watcher;
@@ -35,20 +36,24 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::app::{App, FuzzyState, InputMode, PromptKind, TaskResult};
+use crate::app::{
+    App, FuzzyState, InputMode, PromptKind, RemoteDirResult, SshPickerEntry, SshPickerState,
+    TaskResult,
+};
 use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
 use crate::config::{
-    CliOverrides, Config, DropAction, parse_sort_mode, resolve_default_editor,
-    resolve_default_opener,
+    CliOverrides, Config, DropAction, PaneKind, SshEditMode, parse_sort_mode,
+    resolve_default_editor, resolve_default_opener,
 };
-use crate::dir_size::{DirSizeRequest, spawn_dir_size_worker};
+use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue, spawn_dir_size_worker};
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event, map_mouse_event};
-use crate::ops::Clipboard;
+use crate::ops::{Clipboard, ClipboardOrigin};
 use crate::preview::spawn_preview_worker;
 use crate::preview::video_player::{VideoCommand, kitty_delete_video_seq, spawn_video_player};
 use crate::prompt::PromptState;
-use crate::search::{FuzzyBatch, spawn_fuzzy_walk};
+use crate::remote::{ConnectOutcome, SshSession, SshTarget, discover_ssh_config_hosts};
+use crate::search::{FuzzyBatch, FuzzyCandidate, spawn_fuzzy_walk};
 use crate::watcher::{ConfigWatcher, DirWatcher};
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -63,6 +68,10 @@ const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 struct Cli {
     /// Starting directory (or file paths to drag when --drag is passed)
     paths: Vec<PathBuf>,
+
+    /// Connect to a remote SSH host on startup (e.g. `mybox`, `user@host`, `user@host:/path`)
+    #[arg(long)]
+    ssh: Option<String>,
 
     /// Launch the built-in Wayland drag-and-drop popup for the given path(s)
     #[arg(long)]
@@ -198,7 +207,7 @@ impl TerminalInput {
         }
     }
 
-    fn stop_and_join(mut self) {
+    fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -239,14 +248,33 @@ async fn main() -> Result<()> {
         return drag_window::run_drag_window(cli.paths, &config.theme, cli.keep);
     }
 
-    let start_dir = match cli.paths.into_iter().next() {
-        Some(p) if p.is_dir() => p,
-        Some(p) => p
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
-        None => std::env::current_dir().context("failed to determine current directory")?,
+    let mut initial_ssh: Option<SshTarget> = match cli.ssh {
+        Some(ref raw) => Some(
+            SshTarget::parse(raw, true).ok_or_else(|| anyhow!("invalid --ssh target '{raw}'"))?,
+        ),
+        None => None,
+    };
+
+    let first_arg = cli.paths.into_iter().next();
+    if initial_ssh.is_none()
+        && let Some(ref p) = first_arg
+        && let Some(parsed) = SshTarget::parse(&p.to_string_lossy(), false)
+    {
+        initial_ssh = Some(parsed);
+    }
+
+    let start_dir = if initial_ssh.is_some() {
+        std::env::current_dir().context("failed to determine current directory")?
+    } else {
+        match first_arg {
+            Some(p) if p.is_dir() => p,
+            Some(p) => p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            None => std::env::current_dir().context("failed to determine current directory")?,
+        }
     };
 
     install_panic_hook();
@@ -256,7 +284,16 @@ async fn main() -> Result<()> {
     // gracefully fall back to Unicode half-blocks if unsupported or unresponsive.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
 
-    let final_cwd = run_app(&mut terminal, start_dir, config, lua, cli_overrides, picker).await;
+    let final_cwd = run_app(
+        &mut terminal,
+        start_dir,
+        initial_ssh,
+        config,
+        lua,
+        cli_overrides,
+        picker,
+    )
+    .await;
     restore_terminal(&mut terminal);
 
     let final_cwd = final_cwd?;
@@ -268,12 +305,37 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+enum SshConnectResult {
+    Connected {
+        session: Arc<SshSession>,
+        initial_dir: PathBuf,
+    },
+    NeedsInteractive(SshTarget),
+    Err(String),
+}
+
+enum RemoteFileReady {
+    OpenLocal {
+        session: Arc<SshSession>,
+        remote_path: PathBuf,
+        local_path: PathBuf,
+        entry: FileEntry,
+    },
+    DragLocal(Vec<PathBuf>),
+    CopyLocal(Vec<PathBuf>),
+    Err(String),
+}
+
 struct Channels {
     preview_tx: mpsc::UnboundedSender<preview::PreviewRequest>,
     video_tx: mpsc::UnboundedSender<VideoCommand>,
     dir_size_tx: mpsc::UnboundedSender<DirSizeRequest>,
+    dir_size_result_tx: mpsc::UnboundedSender<DirSizeUpdate>,
     op_tx: mpsc::UnboundedSender<TaskResult>,
     fuzzy_tx: mpsc::UnboundedSender<FuzzyBatch>,
+    remote_dir_tx: mpsc::UnboundedSender<RemoteDirResult>,
+    ssh_connect_tx: mpsc::UnboundedSender<SshConnectResult>,
+    remote_file_tx: mpsc::UnboundedSender<RemoteFileReady>,
     cli_overrides: CliOverrides,
 }
 
@@ -281,6 +343,22 @@ enum SuspendAction {
     Open(OpenSpec),
     BulkRename(Vec<PathBuf>),
     Subshell,
+    SshInteractiveAuth(SshTarget),
+    RemoteEditLocal {
+        session: Arc<SshSession>,
+        remote_path: PathBuf,
+        local_path: PathBuf,
+        editor: String,
+    },
+    RemoteEditRemote {
+        session: Arc<SshSession>,
+        remote_path: PathBuf,
+        editor: String,
+    },
+    RemoteSubshell {
+        session: Arc<SshSession>,
+        remote_cwd: PathBuf,
+    },
 }
 
 struct OpenSpec {
@@ -293,6 +371,7 @@ struct OpenSpec {
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     start_dir: PathBuf,
+    initial_ssh: Option<SshTarget>,
     config: Config,
     lua: LuaRuntime,
     cli_overrides: CliOverrides,
@@ -310,8 +389,12 @@ async fn run_app(
         Arc::clone(&app.preview_render_size),
     );
     let (dir_size_tx, mut dir_size_rx) = spawn_dir_size_worker();
+    let (remote_du_tx, mut remote_du_rx) = mpsc::unbounded_channel::<DirSizeUpdate>();
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
     let (fuzzy_tx, mut fuzzy_rx) = mpsc::unbounded_channel::<FuzzyBatch>();
+    let (remote_dir_tx, mut remote_dir_rx) = mpsc::unbounded_channel::<RemoteDirResult>();
+    let (ssh_connect_tx, mut ssh_connect_rx) = mpsc::unbounded_channel::<SshConnectResult>();
+    let (remote_file_tx, mut remote_file_rx) = mpsc::unbounded_channel::<RemoteFileReady>();
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
     let (cfg_watch_tx, mut cfg_watch_rx) = mpsc::unbounded_channel::<()>();
 
@@ -325,8 +408,12 @@ async fn run_app(
         preview_tx,
         video_tx,
         dir_size_tx,
+        dir_size_result_tx: remote_du_tx,
         op_tx,
         fuzzy_tx,
+        remote_dir_tx,
+        ssh_connect_tx,
+        remote_file_tx,
         cli_overrides: cli_overrides.clone(),
     };
 
@@ -335,17 +422,23 @@ async fn run_app(
     }
 
     let _ = apply_lua_commands(&mut app, &lua, &channels);
-    watcher.watch(&app.cwd);
-
-    if let Some(req) = app.make_preview_request() {
-        let _ = channels.preview_tx.send(req);
+    if !app.is_remote() {
+        watcher.watch(&app.cwd);
     }
-    let _ = channels.video_tx.send(app.video_command_for_selection());
-    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
-    if let Some(entry) = app.selected_entry().cloned() {
-        let errs = lua.dispatch_select(&entry);
-        report_lua_errors(&mut app, &errs);
-        let _ = apply_lua_commands(&mut app, &lua, &channels);
+
+    if let Some(target) = initial_ssh {
+        spawn_ssh_connect(&mut app, target, &channels);
+    } else {
+        if let Some(req) = app.make_preview_request() {
+            let _ = channels.preview_tx.send(req);
+        }
+        let _ = channels.video_tx.send(app.video_command_for_selection());
+        let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
+        if let Some(entry) = app.selected_entry().cloned() {
+            let errs = lua.dispatch_select(&entry);
+            report_lua_errors(&mut app, &errs);
+            let _ = apply_lua_commands(&mut app, &lua, &channels);
+        }
     }
 
     let mut input = TerminalInput::spawn();
@@ -446,41 +539,28 @@ async fn run_app(
                                 handle_action(&mut app, &lua, action, &channels)
                             };
 
-                        watcher.watch(&app.cwd);
+                        if !app.is_remote() {
+                            watcher.watch(&app.cwd);
+                        }
 
                         if let Some(action) = suspend {
-                            let needs_tty = match &action {
-                                SuspendAction::Open(spec) => spec.terminal,
-                                SuspendAction::BulkRename(_) | SuspendAction::Subshell => true,
-                            };
-                            if needs_tty {
-                                let _ = channels.video_tx.send(VideoCommand::Stop);
-                                app.video_playing = false;
-                                // Fully stop and join the input reader thread before handing
-                                // the TTY to a child shell or editor.
-                                input.stop_and_join();
-                                run_suspend_action(terminal, &mut app, action);
-                                input = TerminalInput::spawn();
-                                if let Some(req) = app.make_preview_request() {
-                                    let _ = channels.preview_tx.send(req);
-                                }
-                                let _ = channels.video_tx.send(app.video_command_for_selection());
-                                let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
-                                watch_deadline = None;
-                            } else {
-                                // Pause inline preview while an external player opens the video.
-                                if matches!(action, SuspendAction::Open(_)) && app.video_playing {
-                                    app.video_playing = false;
-                                    let _ = channels.video_tx.send(VideoCommand::Stop);
-                                }
-                                run_suspend_action(terminal, &mut app, action);
-                            }
+                            execute_suspend_flow(
+                                terminal,
+                                &mut app,
+                                action,
+                                &mut input,
+                                &channels,
+                                &mut watch_deadline,
+                            )
+                            .await;
                         }
                     }
                     Event::Paste(text) => {
                         app.clear_status();
                         handle_paste_event(&mut app, &text, &channels);
-                        watcher.watch(&app.cwd);
+                        if !app.is_remote() {
+                            watcher.watch(&app.cwd);
+                        }
                     }
                     Event::Mouse(ev) => {
                         let action =
@@ -506,24 +586,136 @@ async fn run_app(
             Some(dir_size_update) = dir_size_rx.recv() => {
                 app.apply_dir_size_update(dir_size_update);
             }
+            Some(remote_du) = remote_du_rx.recv() => {
+                app.apply_dir_size_update(remote_du);
+            }
             Some(fuzzy_batch) = fuzzy_rx.recv() => {
                 app.apply_fuzzy_batch(fuzzy_batch);
             }
+            Some(remote_dir) = remote_dir_rx.recv() => {
+                if app.apply_remote_dir_result(remote_dir) {
+                    if let Some(req) = app.make_preview_request() {
+                        let _ = channels.preview_tx.send(req);
+                    }
+                    let _ = channels.video_tx.send(app.video_command_for_selection());
+                }
+            }
+            Some(conn_res) = ssh_connect_rx.recv() => {
+                match conn_res {
+                    SshConnectResult::Connected { session, initial_dir } => {
+                        let label = session.display_label();
+                        app.enter_remote_session(session, initial_dir.clone());
+                        app.set_info(format!("Connected to {label}"));
+                        spawn_remote_dir_load(&mut app, initial_dir, None, &channels);
+                    }
+                    SshConnectResult::NeedsInteractive(target) => {
+                        execute_suspend_flow(
+                            terminal,
+                            &mut app,
+                            SuspendAction::SshInteractiveAuth(target),
+                            &mut input,
+                            &channels,
+                            &mut watch_deadline,
+                        )
+                        .await;
+                    }
+                    SshConnectResult::Err(err) => {
+                        app.set_error(format!("SSH: {err}"));
+                    }
+                }
+            }
+            Some(file_ready) = remote_file_rx.recv() => {
+                match file_ready {
+                    RemoteFileReady::OpenLocal {
+                        session,
+                        remote_path,
+                        local_path,
+                        entry,
+                    } => {
+                        if entry.kind == FileKind::Text {
+                            let editor = resolve_default_editor(app.config.editor.as_deref());
+                            execute_suspend_flow(
+                                terminal,
+                                &mut app,
+                                SuspendAction::RemoteEditLocal {
+                                    session,
+                                    remote_path,
+                                    local_path,
+                                    editor,
+                                },
+                                &mut input,
+                                &channels,
+                                &mut watch_deadline,
+                            )
+                            .await;
+                        } else {
+                            let local_entry = FileEntry {
+                                path: local_path,
+                                ..entry
+                            };
+                            if let Some(spec) =
+                                resolve_open_spec(&mut app, &lua, &local_entry, &channels)
+                            {
+                                execute_suspend_flow(
+                                    terminal,
+                                    &mut app,
+                                    SuspendAction::Open(spec),
+                                    &mut input,
+                                    &channels,
+                                    &mut watch_deadline,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    RemoteFileReady::DragLocal(paths) => {
+                        match ops::spawn_drag_source(
+                            &paths,
+                            app.config.drag_cmd.as_ref(),
+                            &channels.cli_overrides,
+                        ) {
+                            Ok(tool) => {
+                                app.set_info(format!(
+                                    "Drag ready for {} remote item(s) ({tool})",
+                                    paths.len()
+                                ));
+                            }
+                            Err(err) => app.set_error(format!("{err}")),
+                        }
+                    }
+                    RemoteFileReady::CopyLocal(paths) => {
+                        match ops::copy_files_to_clipboard(&paths) {
+                            Ok(via) => {
+                                app.set_info(format!(
+                                    "Copied {} remote item(s) ({via})",
+                                    paths.len()
+                                ));
+                            }
+                            Err(err) => app.set_error(format!("{err}")),
+                        }
+                    }
+                    RemoteFileReady::Err(err) => {
+                        app.set_error(format!("SSH download failed: {err}"));
+                    }
+                }
+            }
             Some(()) = watch_rx.recv() => {
                 while watch_rx.try_recv().is_ok() {}
-                if !app.op_in_progress {
+                if !app.op_in_progress && !app.is_remote() {
                     watch_deadline = Some(Instant::now() + WATCH_DEBOUNCE);
                 }
             }
             _ = watch_sleep => {
                 watch_deadline = None;
-                app.invalidate_dir_size_cache();
-                if app.reload_dir(None).is_ok() {
-                    if let Some(req) = app.make_preview_request() {
-                        let _ = channels.preview_tx.send(req);
+                if !app.is_remote() {
+                    app.invalidate_dir_size_cache();
+                    if app.reload_dir(None).is_ok() {
+                        if let Some(req) = app.make_preview_request() {
+                            let _ = channels.preview_tx.send(req);
+                        }
+                        let _ = channels.video_tx.send(app.video_command_for_selection());
+                        let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                     }
-                    let _ = channels.video_tx.send(app.video_command_for_selection());
-                    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                 }
             }
             Some(()) = cfg_watch_rx.recv() => {
@@ -563,12 +755,21 @@ async fn run_app(
                 }
             }
             Some(task_res) = op_rx.recv() => {
+                let select_target = match &task_res {
+                    TaskResult::Ok { select_path, .. } => select_path.clone(),
+                    TaskResult::Err(_) => None,
+                };
                 if app.apply_task_result(task_res) {
-                    if let Some(req) = app.make_preview_request() {
-                        let _ = channels.preview_tx.send(req);
+                    if app.is_remote() {
+                        let cwd = app.cwd.clone();
+                        spawn_remote_dir_load(&mut app, cwd, select_target, &channels);
+                    } else {
+                        if let Some(req) = app.make_preview_request() {
+                            let _ = channels.preview_tx.send(req);
+                        }
+                        let _ = channels.video_tx.send(app.video_command_for_selection());
+                        let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                     }
-                    let _ = channels.video_tx.send(app.video_command_for_selection());
-                    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
                 }
             }
         }
@@ -643,6 +844,11 @@ fn edit_active_prompt(app: &mut App, edit: impl FnOnce(&mut PromptState)) -> boo
             state.recompute_matches();
             false
         }
+        InputMode::SshConnect(state) => {
+            edit(&mut state.prompt);
+            state.recompute();
+            false
+        }
         _ => false,
     }
 }
@@ -669,43 +875,122 @@ fn handle_action(
             if let Some(entry) = app.selected_entry().cloned()
                 && entry.is_dir
             {
-                match app.change_dir(entry.path, None) {
-                    Ok(()) => needs_preview = true,
-                    Err(err) => app.set_error(format!("{err}")),
+                if app.is_remote() {
+                    spawn_remote_dir_load(app, entry.path, None, channels);
+                } else {
+                    match app.change_dir(entry.path, None) {
+                        Ok(()) => needs_preview = true,
+                        Err(err) => app.set_error(format!("{err}")),
+                    }
                 }
             }
         }
         Action::Open => {
             if let Some(entry) = app.selected_entry().cloned() {
                 if entry.is_dir {
-                    match app.change_dir(entry.path, None) {
-                        Ok(()) => needs_preview = true,
-                        Err(err) => app.set_error(format!("{err}")),
+                    if app.is_remote() {
+                        spawn_remote_dir_load(app, entry.path, None, channels);
+                    } else {
+                        match app.change_dir(entry.path, None) {
+                            Ok(()) => needs_preview = true,
+                            Err(err) => app.set_error(format!("{err}")),
+                        }
+                    }
+                } else if let Some(sess) = app.remote.clone() {
+                    if entry.kind == FileKind::Text
+                        && app.config.ssh.edit_mode == SshEditMode::Remote
+                    {
+                        let editor = resolve_default_editor(app.config.editor.as_deref());
+                        suspend_action = Some(SuspendAction::RemoteEditRemote {
+                            session: sess,
+                            remote_path: entry.path,
+                            editor,
+                        });
+                    } else {
+                        app.set_info(format!("Downloading {}...", entry.name));
+                        let tx = channels.remote_file_tx.clone();
+                        tokio::spawn(async move {
+                            let res = match sess
+                                .fetch_to_cache(&entry.path, entry.size, entry.modified)
+                                .await
+                            {
+                                Ok(local_path) => RemoteFileReady::OpenLocal {
+                                    session: sess,
+                                    remote_path: entry.path.clone(),
+                                    local_path,
+                                    entry,
+                                },
+                                Err(e) => RemoteFileReady::Err(format!("{e}")),
+                            };
+                            let _ = tx.send(res);
+                        });
                     }
                 } else if let Some(spec) = resolve_open_spec(app, lua, &entry, channels) {
                     suspend_action = Some(SuspendAction::Open(spec));
                 }
             }
         }
-        Action::GoParent => match app.go_parent() {
-            Ok(changed) => needs_preview = changed,
-            Err(err) => app.set_error(format!("{err}")),
-        },
-        Action::GoHome => match app.go_home() {
-            Ok(changed) => needs_preview = changed,
-            Err(err) => app.set_error(format!("{err}")),
-        },
-        Action::ToggleHidden => match app.toggle_hidden() {
-            Ok(()) => {
-                needs_preview = true;
-                needs_dir_sizes = true;
+        Action::GoParent => {
+            if app.is_remote() {
+                if let Some(parent) = app.cwd.parent().map(Path::to_path_buf)
+                    && parent != app.cwd
+                {
+                    let old = app.cwd.clone();
+                    spawn_remote_dir_load(app, parent, Some(old), channels);
+                }
+            } else {
+                match app.go_parent() {
+                    Ok(changed) => needs_preview = changed,
+                    Err(err) => app.set_error(format!("{err}")),
+                }
             }
-            Err(err) => app.set_error(format!("{err}")),
-        },
-        Action::CycleSort => match app.cycle_sort() {
-            Ok(()) => needs_preview = true,
-            Err(err) => app.set_error(format!("{err}")),
-        },
+        }
+        Action::GoHome => {
+            if let Some(ref sess) = app.remote {
+                let target = sess.remote_home.clone();
+                if target != app.cwd {
+                    spawn_remote_dir_load(app, target, None, channels);
+                }
+            } else {
+                match app.go_home() {
+                    Ok(changed) => needs_preview = changed,
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
+        Action::ToggleHidden => {
+            if app.is_remote() {
+                app.show_hidden = !app.show_hidden;
+                app.set_info(if app.show_hidden {
+                    "Showing hidden files"
+                } else {
+                    "Hiding dotfiles"
+                });
+                let cwd = app.cwd.clone();
+                spawn_remote_dir_load(app, cwd, None, channels);
+            } else {
+                match app.toggle_hidden() {
+                    Ok(()) => {
+                        needs_preview = true;
+                        needs_dir_sizes = true;
+                    }
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
+        Action::CycleSort => {
+            if app.is_remote() {
+                app.sort_mode = app.sort_mode.next();
+                app.set_info(format!("Sorted by {}", app.sort_mode.label()));
+                let cwd = app.cwd.clone();
+                spawn_remote_dir_load(app, cwd, None, channels);
+            } else {
+                match app.cycle_sort() {
+                    Ok(()) => needs_preview = true,
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+        }
         Action::ToggleMark => needs_preview = app.toggle_mark(),
         Action::ClearMarks => app.clear_marks(),
         Action::YankCopy => app.yank_copy(),
@@ -733,26 +1018,37 @@ fn handle_action(
         Action::CopyFile => {
             let targets = app.active_targets();
             if !targets.is_empty() {
-                match ops::copy_files_to_clipboard(&targets) {
-                    Ok(via) => {
-                        app.set_info(format!("Copied {} item(s) ({via})", targets.len()));
+                if let Some(sess) = app.remote.clone() {
+                    spawn_remote_fetch_for_local_tool(app, sess, targets, false, channels);
+                } else {
+                    match ops::copy_files_to_clipboard(&targets) {
+                        Ok(via) => {
+                            app.set_info(format!("Copied {} item(s) ({via})", targets.len()));
+                        }
+                        Err(err) => app.set_error(format!("{err}")),
                     }
-                    Err(err) => app.set_error(format!("{err}")),
                 }
             }
         }
         Action::DragOut => {
             let targets = app.active_targets();
             if !targets.is_empty() {
-                match ops::spawn_drag_source(
-                    &targets,
-                    app.config.drag_cmd.as_ref(),
-                    &channels.cli_overrides,
-                ) {
-                    Ok(tool) => {
-                        app.set_info(format!("Drag ready for {} item(s) ({tool})", targets.len()));
+                if let Some(sess) = app.remote.clone() {
+                    spawn_remote_fetch_for_local_tool(app, sess, targets, true, channels);
+                } else {
+                    match ops::spawn_drag_source(
+                        &targets,
+                        app.config.drag_cmd.as_ref(),
+                        &channels.cli_overrides,
+                    ) {
+                        Ok(tool) => {
+                            app.set_info(format!(
+                                "Drag ready for {} item(s) ({tool})",
+                                targets.len()
+                            ));
+                        }
+                        Err(err) => app.set_error(format!("{err}")),
                     }
-                    Err(err) => app.set_error(format!("{err}")),
                 }
             }
         }
@@ -825,41 +1121,86 @@ fn handle_action(
                 && !sources.is_empty()
             {
                 let count = sources.len();
-                app.clipboard = Some(Clipboard::Copy(sources));
+                app.clipboard = Some(Clipboard::copy_local(sources));
                 app.set_info(format!("Yanked {count} dropped item(s) — press p to paste"));
             }
         }
         Action::Subshell => {
-            suspend_action = Some(SuspendAction::Subshell);
+            if let Some(sess) = app.remote.clone() {
+                suspend_action = Some(SuspendAction::RemoteSubshell {
+                    session: sess,
+                    remote_cwd: app.cwd.clone(),
+                });
+            } else {
+                suspend_action = Some(SuspendAction::Subshell);
+            }
+        }
+        Action::StartSshConnect => {
+            let mut hosts = discover_ssh_config_hosts();
+            for extra in &app.config.ssh.hosts {
+                if !hosts.contains(extra) {
+                    hosts.push(extra.clone());
+                }
+            }
+            let connected_label = app.remote.as_ref().map(|s| s.display_label());
+            app.mode = InputMode::SshConnect(Box::new(SshPickerState::new(hosts, connected_label)));
+        }
+        Action::SshDisconnect => match app.disconnect_remote() {
+            Ok(true) => {
+                needs_preview = true;
+                needs_dir_sizes = true;
+            }
+            Ok(false) => app.set_info("Already browsing locally"),
+            Err(err) => app.set_error(format!("Disconnect error: {err}")),
+        },
+        Action::SshMove(delta) => {
+            if let InputMode::SshConnect(ref mut state) = app.mode {
+                state.move_selection(delta);
+            }
+        }
+        Action::SshSubmit => {
+            if let InputMode::SshConnect(state) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+            {
+                let typed = state.prompt.as_str().trim().to_string();
+                let selected = state.selected_item().cloned();
+                match selected {
+                    Some(SshPickerEntry::Disconnect(_))
+                        if typed.is_empty()
+                            || "disconnect".contains(&typed.to_ascii_lowercase())
+                            || "local".contains(&typed.to_ascii_lowercase()) =>
+                    {
+                        match app.disconnect_remote() {
+                            Ok(true) => {
+                                needs_preview = true;
+                                needs_dir_sizes = true;
+                            }
+                            Ok(false) => {}
+                            Err(err) => app.set_error(format!("Disconnect error: {err}")),
+                        }
+                    }
+                    Some(SshPickerEntry::Host(host))
+                        if !typed.contains('@') && !typed.contains(':') && !typed.contains('/') =>
+                    {
+                        if let Some(target) = SshTarget::parse(&host, true) {
+                            spawn_ssh_connect(app, target, channels);
+                        }
+                    }
+                    _ => {
+                        if let Some(target) = SshTarget::parse(&typed, true) {
+                            spawn_ssh_connect(app, target, channels);
+                        } else if !typed.is_empty() {
+                            app.set_error(format!("Invalid SSH target '{typed}'"));
+                        }
+                    }
+                }
+            }
         }
         Action::Paste => {
             if app.op_in_progress {
                 app.set_error("Another file operation is already running");
             } else if let Some(clip) = app.clipboard.clone() {
-                let dest_dir = app.cwd.clone();
-                let tx = channels.op_tx.clone();
-                app.op_in_progress = true;
-                tokio::task::spawn_blocking(move || {
-                    let result = match clip {
-                        Clipboard::Copy(sources) => match ops::copy_entries(&sources, &dest_dir) {
-                            Ok(n) => TaskResult::Ok {
-                                message: format!("Copied {n} item(s)"),
-                                select_path: None,
-                                clear_clipboard: false,
-                            },
-                            Err(e) => TaskResult::Err(format!("Copy failed: {e}")),
-                        },
-                        Clipboard::Cut(sources) => match ops::move_entries(&sources, &dest_dir) {
-                            Ok(n) => TaskResult::Ok {
-                                message: format!("Moved {n} item(s)"),
-                                select_path: None,
-                                clear_clipboard: true,
-                            },
-                            Err(e) => TaskResult::Err(format!("Move failed: {e}")),
-                        },
-                    };
-                    let _ = tx.send(result);
-                });
+                spawn_paste_operation(app, clip, &channels.op_tx);
             } else {
                 app.set_info("Clipboard is empty");
             }
@@ -869,7 +1210,7 @@ fn handle_action(
             if !targets.is_empty() {
                 app.mode = InputMode::ConfirmDelete {
                     targets,
-                    allow_trash: app.config.trash,
+                    allow_trash: app.config.trash && !app.is_remote(),
                 };
             }
         }
@@ -898,21 +1239,35 @@ fn handle_action(
             {
                 let tx = channels.op_tx.clone();
                 app.op_in_progress = true;
-                tokio::task::spawn_blocking(move || {
-                    let result = match ops::delete_entries(&targets) {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Permanently deleted {n} item(s)"),
-                            select_path: None,
-                            clear_clipboard: false,
-                        },
-                        Err(e) => TaskResult::Err(format!("Delete failed: {e}")),
-                    };
-                    let _ = tx.send(result);
-                });
+                if let Some(sess) = app.remote.clone() {
+                    tokio::spawn(async move {
+                        let result = match sess.delete_entries(&targets).await {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Deleted {n} remote item(s)"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Remote delete failed: {e}")),
+                        };
+                        let _ = tx.send(result);
+                    });
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        let result = match ops::delete_entries(&targets) {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Permanently deleted {n} item(s)"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Delete failed: {e}")),
+                        };
+                        let _ = tx.send(result);
+                    });
+                }
             }
         }
         Action::StartRename => {
-            if app.marked.len() > 1 {
+            if app.marked.len() > 1 && !app.is_remote() {
                 suspend_action = Some(SuspendAction::BulkRename(app.active_targets()));
             } else if let Some(entry) = app.selected_entry() {
                 app.mode = InputMode::Prompt {
@@ -946,13 +1301,47 @@ fn handle_action(
         Action::StartFuzzyFind => {
             app.fuzzy_generation = app.fuzzy_generation.wrapping_add(1);
             let generation = app.fuzzy_generation;
-            let cancel = spawn_fuzzy_walk(
-                generation,
-                app.cwd.clone(),
-                app.show_hidden,
-                channels.fuzzy_tx.clone(),
-            );
-            app.mode = InputMode::FuzzyFind(Box::new(FuzzyState::new(generation, cancel)));
+            if let Some(sess) = app.remote.clone() {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_bg = Arc::clone(&cancel);
+                let cwd = app.cwd.clone();
+                let show_hidden = app.show_hidden;
+                let tx = channels.fuzzy_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(found) = sess.remote_find_entries(&cwd, show_hidden).await
+                        && !cancel_bg.load(Ordering::Relaxed)
+                    {
+                        let candidates: Vec<FuzzyCandidate> = found
+                            .into_iter()
+                            .map(|(display, path, is_dir)| FuzzyCandidate {
+                                display,
+                                path,
+                                is_dir,
+                            })
+                            .collect();
+                        let _ = tx.send(FuzzyBatch {
+                            generation,
+                            items: candidates,
+                            done: true,
+                        });
+                    } else {
+                        let _ = tx.send(FuzzyBatch {
+                            generation,
+                            items: Vec::new(),
+                            done: true,
+                        });
+                    }
+                });
+                app.mode = InputMode::FuzzyFind(Box::new(FuzzyState::new(generation, cancel)));
+            } else {
+                let cancel = spawn_fuzzy_walk(
+                    generation,
+                    app.cwd.clone(),
+                    app.show_hidden,
+                    channels.fuzzy_tx.clone(),
+                );
+                app.mode = InputMode::FuzzyFind(Box::new(FuzzyState::new(generation, cancel)));
+            }
         }
         Action::FuzzyMove(delta) => {
             if let InputMode::FuzzyFind(ref mut state) = app.mode {
@@ -977,9 +1366,13 @@ fn handle_action(
                         .unwrap_or_else(|| app.cwd.clone());
                     (parent, Some(path))
                 };
-                match app.change_dir(dest_dir, select_path.as_deref()) {
-                    Ok(()) => needs_preview = true,
-                    Err(err) => app.set_error(format!("{err}")),
+                if app.is_remote() {
+                    spawn_remote_dir_load(app, dest_dir, select_path, channels);
+                } else {
+                    match app.change_dir(dest_dir, select_path.as_deref()) {
+                        Ok(()) => needs_preview = true,
+                        Err(err) => app.set_error(format!("{err}")),
+                    }
                 }
             }
         }
@@ -1012,28 +1405,58 @@ fn handle_action(
         }
         Action::PromptSubmit => match std::mem::replace(&mut app.mode, InputMode::Normal) {
             InputMode::Prompt { kind, prompt } => {
-                let input = prompt.as_str();
-                let res = match kind {
-                    PromptKind::Rename(target) => ops::rename_entry(&target, input)
-                        .map(|p| ("Renamed successfully".to_string(), p)),
-                    PromptKind::NewFile => {
-                        ops::create_file(&app.cwd, input).map(|p| ("Created file".to_string(), p))
-                    }
-                    PromptKind::NewDir => ops::create_dir(&app.cwd, input)
-                        .map(|p| ("Created directory".to_string(), p)),
-                };
-                match res {
-                    Ok((msg, created_path)) => {
-                        app.invalidate_dir_size_cache();
-                        if let Err(err) = app.reload_dir(Some(&created_path)) {
-                            app.set_error(format!("Reload failed: {err}"));
-                        } else {
-                            app.set_info(msg);
-                            needs_preview = true;
-                            needs_dir_sizes = true;
+                let input = prompt.as_str().to_string();
+                if let Some(sess) = app.remote.clone() {
+                    let cwd = app.cwd.clone();
+                    let tx = channels.op_tx.clone();
+                    app.op_in_progress = true;
+                    tokio::spawn(async move {
+                        let res = match kind {
+                            PromptKind::Rename(target) => sess
+                                .rename_entry(&target, &input)
+                                .await
+                                .map(|p| ("Renamed remote item".to_string(), p)),
+                            PromptKind::NewFile => sess
+                                .create_file(&cwd, &input)
+                                .await
+                                .map(|p| ("Created remote file".to_string(), p)),
+                            PromptKind::NewDir => sess
+                                .create_dir(&cwd, &input)
+                                .await
+                                .map(|p| ("Created remote directory".to_string(), p)),
+                        };
+                        let task_res = match res {
+                            Ok((message, path)) => TaskResult::Ok {
+                                message,
+                                select_path: Some(path),
+                                clear_clipboard: false,
+                            },
+                            Err(err) => TaskResult::Err(format!("{err}")),
+                        };
+                        let _ = tx.send(task_res);
+                    });
+                } else {
+                    let res = match kind {
+                        PromptKind::Rename(target) => ops::rename_entry(&target, &input)
+                            .map(|p| ("Renamed successfully".to_string(), p)),
+                        PromptKind::NewFile => ops::create_file(&app.cwd, &input)
+                            .map(|p| ("Created file".to_string(), p)),
+                        PromptKind::NewDir => ops::create_dir(&app.cwd, &input)
+                            .map(|p| ("Created directory".to_string(), p)),
+                    };
+                    match res {
+                        Ok((msg, created_path)) => {
+                            app.invalidate_dir_size_cache();
+                            if let Err(err) = app.reload_dir(Some(&created_path)) {
+                                app.set_error(format!("Reload failed: {err}"));
+                            } else {
+                                app.set_info(msg);
+                                needs_preview = true;
+                                needs_dir_sizes = true;
+                            }
                         }
+                        Err(err) => app.set_error(format!("{err}")),
                     }
-                    Err(err) => app.set_error(format!("{err}")),
                 }
             }
             InputMode::Filter(prompt) => {
@@ -1067,25 +1490,62 @@ fn handle_action(
         }
         Action::Refresh => {
             app.invalidate_dir_size_cache();
-            match app.reload_dir(None) {
-                Ok(()) => {
-                    app.set_info("Reloaded");
-                    needs_preview = true;
-                    needs_dir_sizes = true;
+            if app.is_remote() {
+                let cwd = app.cwd.clone();
+                spawn_remote_dir_load(app, cwd, None, channels);
+                app.set_info("Reloading remote...");
+            } else {
+                match app.reload_dir(None) {
+                    Ok(()) => {
+                        app.set_info("Reloaded");
+                        needs_preview = true;
+                        needs_dir_sizes = true;
+                    }
+                    Err(err) => app.set_error(format!("{err}")),
                 }
-                Err(err) => app.set_error(format!("{err}")),
             }
         }
         Action::CalcDirSizes => {
-            let req = app.make_dir_size_request(true);
-            if req.dirs.is_empty() {
-                app.set_info("No subdirectories to measure");
+            if let Some(sess) = app.remote.clone() {
+                app.dir_size_generation = app.dir_size_generation.wrapping_add(1);
+                let generation = app.dir_size_generation;
+                let dirs: Vec<PathBuf> = app
+                    .all_entries
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+                    .collect();
+                if dirs.is_empty() {
+                    app.set_info("No subdirectories to measure");
+                } else {
+                    app.set_info(format!("Measuring {} remote dir(s) via du...", dirs.len()));
+                    let tx = channels.dir_size_result_tx.clone();
+                    tokio::spawn(async move {
+                        for dir in dirs {
+                            if let Some(bytes) = sess.remote_du_bytes(&dir).await {
+                                let _ = tx.send(DirSizeUpdate {
+                                    generation,
+                                    path: dir,
+                                    value: DirSizeValue {
+                                        bytes,
+                                        partial: false,
+                                    },
+                                });
+                            }
+                        }
+                    });
+                }
             } else {
-                app.set_info(format!(
-                    "Calculating full sizes for {} dir(s)...",
-                    req.dirs.len()
-                ));
-                let _ = channels.dir_size_tx.send(req);
+                let req = app.make_dir_size_request(true);
+                if req.dirs.is_empty() {
+                    app.set_info("No subdirectories to measure");
+                } else {
+                    app.set_info(format!(
+                        "Calculating full sizes for {} dir(s)...",
+                        req.dirs.len()
+                    ));
+                    let _ = channels.dir_size_tx.send(req);
+                }
             }
         }
         Action::ToggleVideoPlayback => {
@@ -1127,7 +1587,10 @@ fn handle_action(
 
 fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {
     match &app.mode {
-        InputMode::Prompt { .. } | InputMode::Filter(_) | InputMode::FuzzyFind(_) => {
+        InputMode::Prompt { .. }
+        | InputMode::Filter(_)
+        | InputMode::FuzzyFind(_)
+        | InputMode::SshConnect(_) => {
             let sanitized = text.replace(['\r', '\n'], " ");
             let needs_preview = edit_active_prompt(app, |p| {
                 for ch in sanitized.chars() {
@@ -1183,6 +1646,52 @@ fn spawn_drop_transfer(
     let dest_dir = app.cwd.clone();
     let tx = op_tx.clone();
     app.op_in_progress = true;
+    if let Some(sess) = app.remote.clone() {
+        tokio::spawn(async move {
+            let result = match kind {
+                DropTransferKind::Symlink => {
+                    TaskResult::Err("Cannot symlink local files directly onto remote host".into())
+                }
+                DropTransferKind::Copy | DropTransferKind::Move => {
+                    let is_move = matches!(kind, DropTransferKind::Move);
+                    let mut uploaded = 0usize;
+                    let mut err_msg = None;
+                    for src in &sources {
+                        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let dst = sess.unique_remote_path(&dest_dir, name).await;
+                        match sess.upload_recursive(src, &dst).await {
+                            Ok(()) => {
+                                if is_move {
+                                    let _ = ops::delete_entries(std::slice::from_ref(src));
+                                }
+                                uploaded += 1;
+                            }
+                            Err(e) => {
+                                err_msg = Some(format!("Remote upload failed: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    match err_msg {
+                        Some(msg) => TaskResult::Err(msg),
+                        None => TaskResult::Ok {
+                            message: if is_move {
+                                format!("Uploaded & moved {uploaded} item(s)")
+                            } else {
+                                format!("Uploaded {uploaded} item(s)")
+                            },
+                            select_path: None,
+                            clear_clipboard: false,
+                        },
+                    }
+                }
+            };
+            let _ = tx.send(result);
+        });
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         let result = match kind {
             DropTransferKind::Move => match ops::move_entries(&sources, &dest_dir) {
@@ -1386,6 +1895,466 @@ fn run_suspend_action(
                 Ok(_) => app.set_info("Returned from subshell"),
                 Err(err) => app.set_error(format!("Failed to launch '{shell}': {err}")),
             }
+        }
+        SuspendAction::SshInteractiveAuth(_)
+        | SuspendAction::RemoteEditLocal { .. }
+        | SuspendAction::RemoteEditRemote { .. }
+        | SuspendAction::RemoteSubshell { .. } => {}
+    }
+}
+
+async fn execute_suspend_flow(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    action: SuspendAction,
+    input: &mut TerminalInput,
+    channels: &Channels,
+    watch_deadline: &mut Option<Instant>,
+) {
+    let needs_tty = match &action {
+        SuspendAction::Open(spec) => spec.terminal,
+        SuspendAction::BulkRename(_)
+        | SuspendAction::Subshell
+        | SuspendAction::SshInteractiveAuth(_)
+        | SuspendAction::RemoteEditLocal { .. }
+        | SuspendAction::RemoteEditRemote { .. }
+        | SuspendAction::RemoteSubshell { .. } => true,
+    };
+
+    if !needs_tty {
+        if matches!(action, SuspendAction::Open(_)) && app.video_playing {
+            app.video_playing = false;
+            let _ = channels.video_tx.send(VideoCommand::Stop);
+        }
+        run_suspend_action(terminal, app, action);
+        return;
+    }
+
+    let _ = channels.video_tx.send(VideoCommand::Stop);
+    app.video_playing = false;
+    input.stop_and_join();
+
+    match action {
+        SuspendAction::SshInteractiveAuth(target) => {
+            restore_terminal(terminal);
+            let master_res =
+                SshSession::establish_master_interactive(&target, app.config.ssh.control_persist);
+            let _ = reenter_terminal(terminal, app.config.mouse);
+            *input = TerminalInput::spawn();
+            *watch_deadline = None;
+
+            match master_res {
+                Ok((id, sock)) => {
+                    app.set_info(format!("Opening SFTP on {}...", target.display_label()));
+                    let tx = channels.ssh_connect_tx.clone();
+                    tokio::spawn(async move {
+                        let res = match SshSession::open_on_existing_master(id, target, sock).await
+                        {
+                            Ok(sess) => {
+                                let sess = Arc::new(sess);
+                                match sess.resolve_initial_dir().await {
+                                    Ok(dir) => SshConnectResult::Connected {
+                                        session: sess,
+                                        initial_dir: dir,
+                                    },
+                                    Err(e) => SshConnectResult::Err(format!("{e}")),
+                                }
+                            }
+                            Err(e) => SshConnectResult::Err(format!("{e}")),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+                Err(err) => app.set_error(format!("{err}")),
+            }
+            return;
+        }
+        SuspendAction::RemoteEditLocal {
+            session,
+            remote_path,
+            local_path,
+            editor,
+        } => {
+            let before_bytes = std::fs::read(&local_path).ok();
+            restore_terminal(terminal);
+            let status = Command::new(&editor)
+                .arg(&local_path)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status();
+            let _ = reenter_terminal(terminal, app.config.mouse);
+            *input = TerminalInput::spawn();
+            *watch_deadline = None;
+
+            match status {
+                Ok(s) if s.success() => {
+                    let after_bytes = std::fs::read(&local_path).ok();
+                    if before_bytes != after_bytes {
+                        let tx = channels.op_tx.clone();
+                        let name = remote_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| remote_path.display().to_string());
+                        let host = session.display_label();
+                        app.op_in_progress = true;
+                        app.set_info(format!("Uploading {name} to {host}..."));
+                        tokio::spawn(async move {
+                            let res = match session.upload_file(&local_path, &remote_path).await {
+                                Ok(_) => TaskResult::Ok {
+                                    message: format!("Uploaded {name} to {host}"),
+                                    select_path: Some(remote_path),
+                                    clear_clipboard: false,
+                                },
+                                Err(e) => TaskResult::Err(format!("Upload failed: {e}")),
+                            };
+                            let _ = tx.send(res);
+                        });
+                    } else {
+                        app.set_info("No changes to upload");
+                    }
+                }
+                Ok(s) => app.set_error(format!("'{editor}' exited with {s}")),
+                Err(err) => app.set_error(format!("Failed to launch '{editor}': {err}")),
+            }
+            return;
+        }
+        SuspendAction::RemoteEditRemote {
+            session,
+            remote_path,
+            editor,
+        } => {
+            restore_terminal(terminal);
+            let status = session
+                .build_remote_editor_command(&editor, &remote_path)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status();
+            let _ = reenter_terminal(terminal, app.config.mouse);
+            *input = TerminalInput::spawn();
+            *watch_deadline = None;
+
+            match status {
+                Ok(_) => {
+                    let cwd = app.cwd.clone();
+                    spawn_remote_dir_load(app, cwd, Some(remote_path), channels);
+                }
+                Err(err) => app.set_error(format!("Remote editor failed: {err}")),
+            }
+            return;
+        }
+        SuspendAction::RemoteSubshell {
+            session,
+            remote_cwd,
+        } => {
+            let label = session.display_label();
+            restore_terminal(terminal);
+            let status = session
+                .build_subshell_command(&remote_cwd)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status();
+            let _ = reenter_terminal(terminal, app.config.mouse);
+            *input = TerminalInput::spawn();
+            *watch_deadline = None;
+
+            match status {
+                Ok(_) => {
+                    app.set_info(format!("Returned from {label} shell"));
+                    let cwd = app.cwd.clone();
+                    spawn_remote_dir_load(app, cwd, None, channels);
+                }
+                Err(err) => app.set_error(format!("Remote shell failed: {err}")),
+            }
+            return;
+        }
+        other => {
+            run_suspend_action(terminal, app, other);
+        }
+    }
+
+    *input = TerminalInput::spawn();
+    if let Some(req) = app.make_preview_request() {
+        let _ = channels.preview_tx.send(req);
+    }
+    let _ = channels.video_tx.send(app.video_command_for_selection());
+    let _ = channels.dir_size_tx.send(app.make_dir_size_request(false));
+    *watch_deadline = None;
+}
+
+fn spawn_ssh_connect(app: &mut App, target: SshTarget, channels: &Channels) {
+    app.set_info(format!("Connecting to {}...", target.display_label()));
+    let persist = app.config.ssh.control_persist;
+    let tx = channels.ssh_connect_tx.clone();
+    tokio::spawn(async move {
+        let res = match SshSession::connect_non_interactive(target.clone(), persist).await {
+            Ok(ConnectOutcome::Connected(session)) => match session.resolve_initial_dir().await {
+                Ok(initial_dir) => SshConnectResult::Connected {
+                    session,
+                    initial_dir,
+                },
+                Err(e) => SshConnectResult::Err(format!("{e}")),
+            },
+            Ok(ConnectOutcome::NeedsInteractiveAuth) => SshConnectResult::NeedsInteractive(target),
+            Err(e) => SshConnectResult::Err(format!("{e}")),
+        };
+        let _ = tx.send(res);
+    });
+}
+
+fn spawn_remote_dir_load(
+    app: &mut App,
+    target_dir: PathBuf,
+    select_target: Option<PathBuf>,
+    channels: &Channels,
+) {
+    let Some(sess) = app.remote.clone() else {
+        return;
+    };
+    let generation = app.next_remote_dir_gen();
+    let show_hidden = app.show_hidden;
+    let sort_mode = app.sort_mode;
+    let need_parent = app.config.ui.panes.contains(&PaneKind::Parent);
+    let tx = channels.remote_dir_tx.clone();
+
+    tokio::spawn(async move {
+        let entries = sess
+            .list_entries(&target_dir, show_hidden, sort_mode)
+            .await
+            .map_err(|e| format!("{e}"));
+        let parent_entries = if need_parent
+            && entries.is_ok()
+            && let Some(parent_dir) = target_dir.parent()
+            && let Ok(p_list) = sess.list_entries(parent_dir, show_hidden, sort_mode).await
+        {
+            let p_sel = p_list.iter().position(|e| e.path == target_dir);
+            Some((p_list, p_sel))
+        } else {
+            None
+        };
+        let _ = tx.send(RemoteDirResult {
+            generation,
+            cwd: target_dir,
+            select_target,
+            entries,
+            parent_entries,
+        });
+    });
+}
+
+fn spawn_remote_fetch_for_local_tool(
+    app: &mut App,
+    sess: Arc<SshSession>,
+    targets: Vec<PathBuf>,
+    is_drag: bool,
+    channels: &Channels,
+) {
+    let max_bytes = app.config.ssh.max_preview_bytes;
+    let tx = channels.remote_file_tx.clone();
+    app.set_info(format!("Fetching {} remote item(s)...", targets.len()));
+    tokio::spawn(async move {
+        let mut local_paths = Vec::new();
+        for remote_path in targets {
+            match sess.stat_entry(&remote_path).await {
+                Ok(entry) if entry.is_dir => {
+                    let _ = tx.send(RemoteFileReady::Err(
+                        "Remote drag/copy supports files (use y/p to download folders)".into(),
+                    ));
+                    return;
+                }
+                Ok(entry) if entry.size > max_bytes => {
+                    let _ = tx.send(RemoteFileReady::Err(format!(
+                        "'{}' exceeds ssh.max_preview_bytes cap",
+                        entry.name
+                    )));
+                    return;
+                }
+                Ok(entry) => {
+                    match sess
+                        .fetch_to_cache(&remote_path, entry.size, entry.modified)
+                        .await
+                    {
+                        Ok(local) => local_paths.push(local),
+                        Err(e) => {
+                            let _ = tx.send(RemoteFileReady::Err(format!("{e}")));
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(RemoteFileReady::Err(format!("{e}")));
+                    return;
+                }
+            }
+        }
+        let msg = if is_drag {
+            RemoteFileReady::DragLocal(local_paths)
+        } else {
+            RemoteFileReady::CopyLocal(local_paths)
+        };
+        let _ = tx.send(msg);
+    });
+}
+
+fn spawn_paste_operation(
+    app: &mut App,
+    clip: Clipboard,
+    op_tx: &mpsc::UnboundedSender<TaskResult>,
+) {
+    let dest_dir = app.cwd.clone();
+    let tx = op_tx.clone();
+    app.op_in_progress = true;
+    let dst_remote = app.remote.clone();
+
+    match (clip.origin, dst_remote) {
+        (ClipboardOrigin::Local, None) => {
+            let sources = clip.paths;
+            let is_cut = clip.is_cut;
+            tokio::task::spawn_blocking(move || {
+                let result = if is_cut {
+                    match ops::move_entries(&sources, &dest_dir) {
+                        Ok(n) => TaskResult::Ok {
+                            message: format!("Moved {n} item(s)"),
+                            select_path: None,
+                            clear_clipboard: true,
+                        },
+                        Err(e) => TaskResult::Err(format!("Move failed: {e}")),
+                    }
+                } else {
+                    match ops::copy_entries(&sources, &dest_dir) {
+                        Ok(n) => TaskResult::Ok {
+                            message: format!("Copied {n} item(s)"),
+                            select_path: None,
+                            clear_clipboard: false,
+                        },
+                        Err(e) => TaskResult::Err(format!("Copy failed: {e}")),
+                    }
+                };
+                let _ = tx.send(result);
+            });
+        }
+        (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) if src_sess.id == dst_sess.id => {
+            let sources = clip.paths;
+            let is_cut = clip.is_cut;
+            tokio::spawn(async move {
+                let result = if is_cut {
+                    match dst_sess.move_remote_entries(&sources, &dest_dir).await {
+                        Ok(n) => TaskResult::Ok {
+                            message: format!("Moved {n} remote item(s)"),
+                            select_path: None,
+                            clear_clipboard: true,
+                        },
+                        Err(e) => TaskResult::Err(format!("Remote move failed: {e}")),
+                    }
+                } else {
+                    match dst_sess.copy_remote_entries(&sources, &dest_dir).await {
+                        Ok(n) => TaskResult::Ok {
+                            message: format!("Copied {n} remote item(s)"),
+                            select_path: None,
+                            clear_clipboard: false,
+                        },
+                        Err(e) => TaskResult::Err(format!("Remote copy failed: {e}")),
+                    }
+                };
+                let _ = tx.send(result);
+            });
+        }
+        (ClipboardOrigin::Remote(src_sess), None) => {
+            // Remote -> Local download!
+            let sources = clip.paths;
+            let is_cut = clip.is_cut;
+            let label = src_sess.display_label();
+            tokio::spawn(async move {
+                let mut count = 0usize;
+                for src in &sources {
+                    let Some(name) = src.file_name() else {
+                        continue;
+                    };
+                    let local_dst = ops::unique_dest_path(&dest_dir, name);
+                    if let Err(e) = src_sess.download_recursive(src, &local_dst).await {
+                        let _ = tx.send(TaskResult::Err(format!("Download failed: {e}")));
+                        return;
+                    }
+                    if is_cut {
+                        let _ = src_sess.delete_entries(std::slice::from_ref(src)).await;
+                    }
+                    count += 1;
+                }
+                let verb = if is_cut { "Moved" } else { "Downloaded" };
+                let _ = tx.send(TaskResult::Ok {
+                    message: format!("{verb} {count} item(s) from {label}"),
+                    select_path: None,
+                    clear_clipboard: is_cut,
+                });
+            });
+        }
+        (ClipboardOrigin::Local, Some(dst_sess)) => {
+            // Local -> Remote upload!
+            let sources = clip.paths;
+            let is_cut = clip.is_cut;
+            let label = dst_sess.display_label();
+            tokio::spawn(async move {
+                let mut count = 0usize;
+                for src in &sources {
+                    let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let remote_dst = dst_sess.unique_remote_path(&dest_dir, name).await;
+                    if let Err(e) = dst_sess.upload_recursive(src, &remote_dst).await {
+                        let _ = tx.send(TaskResult::Err(format!("Upload failed: {e}")));
+                        return;
+                    }
+                    if is_cut {
+                        let _ = ops::delete_entries(std::slice::from_ref(src));
+                    }
+                    count += 1;
+                }
+                let verb = if is_cut { "Moved" } else { "Uploaded" };
+                let _ = tx.send(TaskResult::Ok {
+                    message: format!("{verb} {count} item(s) to {label}"),
+                    select_path: None,
+                    clear_clipboard: is_cut,
+                });
+            });
+        }
+        (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) => {
+            // Remote A -> Remote B transfer via local temp staging.
+            let sources = clip.paths;
+            let is_cut = clip.is_cut;
+            tokio::spawn(async move {
+                let Ok(stage) = tempfile::TempDir::new() else {
+                    let _ = tx.send(TaskResult::Err("Failed to create temp staging dir".into()));
+                    return;
+                };
+                let mut count = 0usize;
+                for src in &sources {
+                    let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let staged = stage.path().join(name);
+                    if let Err(e) = src_sess.download_recursive(src, &staged).await {
+                        let _ =
+                            tx.send(TaskResult::Err(format!("Cross-host download failed: {e}")));
+                        return;
+                    }
+                    let remote_dst = dst_sess.unique_remote_path(&dest_dir, name).await;
+                    if let Err(e) = dst_sess.upload_recursive(&staged, &remote_dst).await {
+                        let _ = tx.send(TaskResult::Err(format!("Cross-host upload failed: {e}")));
+                        return;
+                    }
+                    if is_cut {
+                        let _ = src_sess.delete_entries(std::slice::from_ref(src)).await;
+                    }
+                    count += 1;
+                }
+                let _ = tx.send(TaskResult::Ok {
+                    message: format!("Transferred {count} item(s) between hosts"),
+                    select_path: None,
+                    clear_clipboard: is_cut,
+                });
+            });
         }
     }
 }

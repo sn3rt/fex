@@ -17,6 +17,7 @@ use crate::ops::Clipboard;
 use crate::preview::video_player::{VideoCommand, VideoFrame, pack_size};
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
 use crate::prompt::PromptState;
+use crate::remote::SshSession;
 use crate::search::{FuzzyBatch, FuzzyCandidate, FuzzyMatch, filter_entries, score_candidates};
 
 const MAX_FUZZY_RESULTS: usize = 200;
@@ -85,6 +86,77 @@ impl FuzzyState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshPickerEntry {
+    Disconnect(String),
+    Host(String),
+}
+
+#[derive(Debug)]
+pub struct SshPickerState {
+    pub prompt: PromptState,
+    pub all_hosts: Vec<String>,
+    pub connected_label: Option<String>,
+    pub items: Vec<SshPickerEntry>,
+    pub selected: usize,
+}
+
+impl SshPickerState {
+    pub fn new(hosts: Vec<String>, connected_label: Option<String>) -> Self {
+        let mut s = Self {
+            prompt: PromptState::empty(),
+            all_hosts: hosts,
+            connected_label,
+            items: Vec::new(),
+            selected: 0,
+        };
+        s.recompute();
+        s
+    }
+
+    pub fn recompute(&mut self) {
+        let q = self.prompt.as_str().trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+        if let Some(ref label) = self.connected_label
+            && (q.is_empty() || "disconnect".contains(&q) || "local".contains(&q))
+        {
+            items.push(SshPickerEntry::Disconnect(label.clone()));
+        }
+        for host in &self.all_hosts {
+            if q.is_empty() || host.to_ascii_lowercase().contains(&q) {
+                items.push(SshPickerEntry::Host(host.clone()));
+            }
+        }
+        self.items = items;
+        if self.items.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.items.len() - 1);
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max_idx = (self.items.len() - 1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, max_idx) as usize;
+    }
+
+    pub fn selected_item(&self) -> Option<&SshPickerEntry> {
+        self.items.get(self.selected)
+    }
+}
+
+pub struct RemoteDirResult {
+    pub generation: u64,
+    pub cwd: PathBuf,
+    pub select_target: Option<PathBuf>,
+    pub entries: std::result::Result<Vec<FileEntry>, String>,
+    pub parent_entries: Option<(Vec<FileEntry>, Option<usize>)>,
+}
+
 #[derive(Debug)]
 pub enum InputMode {
     Normal,
@@ -99,6 +171,7 @@ pub enum InputMode {
     },
     Filter(PromptState),
     FuzzyFind(Box<FuzzyState>),
+    SshConnect(Box<SshPickerState>),
     Help,
 }
 
@@ -127,6 +200,10 @@ pub enum TaskResult {
 pub struct App {
     pub config: Config,
     pub cwd: PathBuf,
+    pub remote: Option<Arc<SshSession>>,
+    pub local_return_cwd: Option<PathBuf>,
+    pub remote_dir_generation: u64,
+    pub remote_loading: bool,
     pub all_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
     pub parent_entries: Vec<FileEntry>,
@@ -165,6 +242,10 @@ impl App {
         let mut app = Self {
             config,
             cwd,
+            remote: None,
+            local_return_cwd: None,
+            remote_dir_generation: 0,
+            remote_loading: false,
             all_entries: Vec::new(),
             entries: Vec::new(),
             parent_entries: Vec::new(),
@@ -222,7 +303,127 @@ impl App {
         self.status = None;
     }
 
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn current_remote_id(&self) -> Option<u64> {
+        self.remote.as_ref().map(|s| s.id)
+    }
+
+    pub fn display_cwd(&self) -> String {
+        match &self.remote {
+            Some(sess) => sess.abbreviate_remote_path(&self.cwd),
+            None => crate::fs_entry::abbreviate_home(&self.cwd),
+        }
+    }
+
+    pub fn next_remote_dir_gen(&mut self) -> u64 {
+        self.remote_dir_generation = self.remote_dir_generation.wrapping_add(1);
+        self.remote_loading = true;
+        self.remote_dir_generation
+    }
+
+    pub fn apply_remote_dir_result(&mut self, res: RemoteDirResult) -> bool {
+        if res.generation != self.remote_dir_generation || self.remote.is_none() {
+            return false;
+        }
+        self.remote_loading = false;
+        match res.entries {
+            Ok(mut entries) => {
+                let prev_selected = res.select_target.or_else(|| {
+                    if res.cwd == self.cwd {
+                        self.selected_entry().map(|e| e.path.clone())
+                    } else {
+                        self.dir_history.get(&res.cwd).cloned()
+                    }
+                });
+                let prev_idx = if res.cwd == self.cwd {
+                    self.list_state.selected().unwrap_or(0)
+                } else {
+                    0
+                };
+                if res.cwd != self.cwd {
+                    self.record_history();
+                    self.cwd = res.cwd;
+                    self.filter = None;
+                }
+                for entry in &mut entries {
+                    if entry.is_dir
+                        && let Some((cached_mtime, val)) = self.dir_size_cache.get(&entry.path)
+                        && *cached_mtime == entry.modified
+                    {
+                        entry.dir_size = Some(*val);
+                        entry.size = val.bytes;
+                    }
+                }
+                if self.sort_mode == SortMode::Size {
+                    sort_entries(&mut entries, self.sort_mode);
+                }
+                self.all_entries = entries;
+                self.rebuild_visible_entries(prev_selected.as_deref(), prev_idx);
+                if let Some((p_entries, p_sel)) = res.parent_entries {
+                    self.parent_entries = p_entries;
+                    self.parent_list_state.select(p_sel);
+                } else {
+                    self.parent_entries.clear();
+                    self.parent_list_state.select(None);
+                }
+                true
+            }
+            Err(err) => {
+                self.set_error(format!("Remote: {err}"));
+                false
+            }
+        }
+    }
+
+    pub fn enter_remote_session(&mut self, session: Arc<SshSession>, initial_dir: PathBuf) {
+        if self.remote.is_none() {
+            self.local_return_cwd = Some(self.cwd.clone());
+        }
+        self.record_history();
+        self.remote = Some(session);
+        self.cwd = initial_dir;
+        self.filter = None;
+        self.marked.clear();
+        self.all_entries.clear();
+        self.entries.clear();
+        self.parent_entries.clear();
+        self.list_state.select(None);
+        self.parent_list_state.select(None);
+        self.preview = PreviewState::Empty;
+        self.video_frame = None;
+        self.video_playing = false;
+    }
+
+    pub fn disconnect_remote(&mut self) -> Result<bool> {
+        let Some(sess) = self.remote.take() else {
+            return Ok(false);
+        };
+        let label = sess.display_label();
+        self.remote_dir_generation = self.remote_dir_generation.wrapping_add(1);
+        self.remote_loading = false;
+        self.filter = None;
+        self.marked.clear();
+        self.video_frame = None;
+        self.video_playing = false;
+        let return_dir = self
+            .local_return_cwd
+            .take()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.cwd = return_dir;
+        self.reload_dir(None)?;
+        self.set_info(format!("Disconnected from {label}"));
+        Ok(true)
+    }
+
     pub fn reload_dir(&mut self, preferred_selection: Option<&Path>) -> Result<()> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
         let prev_selected_path = preferred_selection
             .map(Path::to_path_buf)
             .or_else(|| self.selected_entry().map(|e| e.path.clone()))
@@ -257,6 +458,9 @@ impl App {
     }
 
     pub fn refresh_parent_entries(&mut self) {
+        if self.remote.is_some() {
+            return;
+        }
         if !self.config.ui.panes.contains(&PaneKind::Parent) {
             self.parent_entries.clear();
             self.parent_list_state.select(None);
@@ -455,7 +659,10 @@ impl App {
             return;
         }
         let n = targets.len();
-        self.clipboard = Some(Clipboard::Copy(targets));
+        self.clipboard = Some(match &self.remote {
+            Some(sess) => Clipboard::copy_remote(Arc::clone(sess), targets),
+            None => Clipboard::copy_local(targets),
+        });
         self.marked.clear();
         self.set_info(format!("Yanked {n} item(s) to copy"));
     }
@@ -466,7 +673,10 @@ impl App {
             return;
         }
         let n = targets.len();
-        self.clipboard = Some(Clipboard::Cut(targets));
+        self.clipboard = Some(match &self.remote {
+            Some(sess) => Clipboard::cut_remote(Arc::clone(sess), targets),
+            None => Clipboard::cut_local(targets),
+        });
         self.marked.clear();
         self.set_info(format!("Marked {n} item(s) to move"));
     }
@@ -484,19 +694,30 @@ impl App {
 
         let path = entry.path.clone();
         let kind = entry.kind;
+        let size = entry.size;
+        let modified = entry.modified;
         self.preview = PreviewState::Loading;
 
         Some(PreviewRequest {
             generation: self.preview_generation,
             path,
             kind,
+            size,
+            modified,
             show_hidden: self.show_hidden,
             sort_mode: self.sort_mode,
+            remote: self.remote.clone(),
+            remote_max_preview_bytes: self.config.ssh.max_preview_bytes,
         })
     }
 
     pub fn video_command_for_selection(&mut self) -> VideoCommand {
-        if !self.config.preview.video_autoplay {
+        let autoplay = if self.remote.is_some() {
+            self.config.ssh.video_autoplay
+        } else {
+            self.config.preview.video_autoplay
+        };
+        if !autoplay {
             self.video_playing = false;
             return VideoCommand::Stop;
         }
@@ -509,6 +730,7 @@ impl App {
             return VideoCommand::Start {
                 generation: self.preview_generation,
                 path,
+                remote: self.remote.clone(),
             };
         }
         self.video_playing = false;
@@ -528,6 +750,7 @@ impl App {
             Some(VideoCommand::Start {
                 generation: self.preview_generation,
                 path: video_path,
+                remote: self.remote.clone(),
             })
         }
     }
@@ -579,7 +802,9 @@ impl App {
             }
         }
 
-        let dirs = if !force_uncapped && self.config.dir_size != DirSizeMode::Auto {
+        let dirs = if self.remote.is_some()
+            || (!force_uncapped && self.config.dir_size != DirSizeMode::Auto)
+        {
             Vec::new()
         } else {
             self.all_entries

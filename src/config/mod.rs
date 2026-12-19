@@ -363,9 +363,37 @@ pub struct StyledSegment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshEditMode {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConfig {
+    pub hosts: Vec<String>,
+    pub max_preview_bytes: u64,
+    pub video_autoplay: bool,
+    pub edit_mode: SshEditMode,
+    pub control_persist: u64,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            max_preview_bytes: 20 * 1024 * 1024,
+            video_autoplay: false,
+            edit_mode: SshEditMode::Local,
+            control_persist: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarWidget {
     Cwd,
     CwdFull,
+    Remote,
     Filter,
     Clipboard,
     Hidden,
@@ -459,6 +487,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub header: BarConfig,
     pub status: BarConfig,
+    pub ssh: SshConfig,
 }
 
 impl Default for Config {
@@ -479,6 +508,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             header: BarConfig::default_header(),
             status: BarConfig::default_status(),
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -517,6 +547,7 @@ impl Config {
         self.ui = fresh.ui;
         self.header = fresh.header;
         self.status = fresh.status;
+        self.ssh = fresh.ssh;
     }
 }
 
@@ -599,10 +630,19 @@ pub fn parse_bar_position(raw: &str) -> Option<BarPosition> {
     }
 }
 
+pub fn parse_ssh_edit_mode(raw: &str) -> Option<SshEditMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local" => Some(SshEditMode::Local),
+        "remote" => Some(SshEditMode::Remote),
+        _ => None,
+    }
+}
+
 pub fn parse_bar_widget(raw: &str) -> Option<BarWidget> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cwd" => Some(BarWidget::Cwd),
         "cwd_full" | "full_cwd" => Some(BarWidget::CwdFull),
+        "remote" | "ssh" => Some(BarWidget::Remote),
         "filter" => Some(BarWidget::Filter),
         "clipboard" | "clip" => Some(BarWidget::Clipboard),
         "hidden" => Some(BarWidget::Hidden),

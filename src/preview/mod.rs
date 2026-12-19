@@ -3,9 +3,9 @@ pub mod media;
 pub mod text;
 pub mod video_player;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
@@ -22,17 +22,24 @@ use crate::preview::media::{
     extract_video_thumbnail, load_image, probe_audio_metadata, probe_pdf_pages,
     probe_video_metadata, render_pdf_page_image,
 };
-use crate::preview::text::{TextPreview, TextPreviewOutcome, load_text_preview};
+use crate::preview::text::{
+    TextPreview, TextPreviewOutcome, load_text_preview, load_text_preview_from_bytes,
+};
+use crate::remote::SshSession;
 
 const DIR_PREVIEW_LIMIT: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PreviewRequest {
     pub generation: u64,
     pub path: PathBuf,
     pub kind: FileKind,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
     pub show_hidden: bool,
     pub sort_mode: SortMode,
+    pub remote: Option<Arc<SshSession>>,
+    pub remote_max_preview_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +158,10 @@ async fn generate_preview(
     picker: Picker,
     preview_cfg: PreviewConfig,
 ) -> PreviewContent {
+    if let Some(ref session) = req.remote {
+        return generate_remote_preview(req, session, picker, preview_cfg).await;
+    }
+
     let path = req.path.clone();
 
     match req.kind {
@@ -310,6 +321,113 @@ async fn generate_preview(
             }
         }
         FileKind::Binary => metadata_fallback(path).await,
+    }
+}
+
+async fn generate_remote_preview(
+    req: &PreviewRequest,
+    session: &Arc<SshSession>,
+    picker: Picker,
+    preview_cfg: PreviewConfig,
+) -> PreviewContent {
+    let remote_path = req.path.clone();
+
+    match req.kind {
+        FileKind::Directory => {
+            match session
+                .list_entries(&remote_path, req.show_hidden, req.sort_mode)
+                .await
+            {
+                Ok(mut entries) => {
+                    entries.truncate(DIR_PREVIEW_LIMIT);
+                    PreviewContent::Directory(entries)
+                }
+                Err(e) => PreviewContent::Error(format!("{e}")),
+            }
+        }
+        FileKind::Text => match session
+            .read_prefix(&remote_path, preview_cfg.max_bytes)
+            .await
+        {
+            Ok((bytes, truncated)) => {
+                let path_for_syntax = remote_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    load_text_preview_from_bytes(&path_for_syntax, bytes, truncated, &preview_cfg)
+                })
+                .await
+                {
+                    Ok(Ok(TextPreviewOutcome::Text(tp))) => PreviewContent::Text(tp),
+                    Ok(Ok(TextPreviewOutcome::Binary)) => {
+                        remote_metadata_fallback(session, &remote_path).await
+                    }
+                    Ok(Err(e)) => PreviewContent::Error(format!("{e}")),
+                    Err(e) => PreviewContent::Error(format!("preview task failed: {e}")),
+                }
+            }
+            Err(e) => PreviewContent::Error(format!("{e}")),
+        },
+        FileKind::Binary => remote_metadata_fallback(session, &remote_path).await,
+        FileKind::Video => {
+            if req.size <= req.remote_max_preview_bytes && req.remote_max_preview_bytes > 0 {
+                match session
+                    .fetch_to_cache(&remote_path, req.size, req.modified)
+                    .await
+                {
+                    Ok(cached) => {
+                        let local_req = PreviewRequest {
+                            path: cached,
+                            remote: None,
+                            ..req.clone()
+                        };
+                        return Box::pin(generate_preview(&local_req, picker, preview_cfg)).await;
+                    }
+                    Err(e) => return PreviewContent::Error(format!("SSH download failed: {e}")),
+                }
+            }
+            PreviewContent::Video {
+                protocol: None,
+                meta: VideoMeta::default(),
+                hint: Some(format!(
+                    "Remote video ({}) exceeds {} preview cap — press P to stream live or Enter to download & open",
+                    format_size(req.size),
+                    format_size(req.remote_max_preview_bytes)
+                )),
+            }
+        }
+        FileKind::Image | FileKind::Archive | FileKind::Audio | FileKind::Pdf => {
+            if req.size > req.remote_max_preview_bytes {
+                let mut content = remote_metadata_fallback(session, &remote_path).await;
+                if let PreviewContent::Metadata(ref mut meta) = content {
+                    meta.size = format!(
+                        "{} (exceeds {} remote preview cap — Enter to open)",
+                        meta.size,
+                        format_size(req.remote_max_preview_bytes)
+                    );
+                }
+                return content;
+            }
+            match session
+                .fetch_to_cache(&remote_path, req.size, req.modified)
+                .await
+            {
+                Ok(cached) => {
+                    let local_req = PreviewRequest {
+                        path: cached,
+                        remote: None,
+                        ..req.clone()
+                    };
+                    Box::pin(generate_preview(&local_req, picker, preview_cfg)).await
+                }
+                Err(e) => PreviewContent::Error(format!("SSH download failed: {e}")),
+            }
+        }
+    }
+}
+
+async fn remote_metadata_fallback(session: &Arc<SshSession>, path: &Path) -> PreviewContent {
+    match session.stat_entry(path).await {
+        Ok(entry) => PreviewContent::Metadata(FileMetaSummary::from_entry(&entry)),
+        Err(e) => PreviewContent::Error(format!("{e}")),
     }
 }
 

@@ -25,6 +25,10 @@ pub enum Action {
     CopyFile,
     DragOut,
     Subshell,
+    StartSshConnect,
+    SshDisconnect,
+    SshMove(isize),
+    SshSubmit,
     StartDelete,
     ConfirmTrash,
     ConfirmPermanentDelete,
@@ -121,6 +125,7 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
         },
         InputMode::Prompt { .. } | InputMode::Filter(_) => map_prompt_key(key),
         InputMode::FuzzyFind(_) => map_fuzzy_key(key),
+        InputMode::SshConnect(_) => map_ssh_key(key),
         InputMode::Help => match key.code {
             KeyCode::Esc | KeyCode::Char('?' | 'q') => Action::CancelModal,
             _ => Action::None,
@@ -186,6 +191,35 @@ fn map_fuzzy_key(key: KeyEvent) -> Action {
     }
 }
 
+fn map_ssh_key(key: KeyEvent) -> Action {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('j' | 'n') => Action::SshMove(1),
+            KeyCode::Char('k' | 'p') => Action::SshMove(-1),
+            KeyCode::Char('a') => Action::PromptHome,
+            KeyCode::Char('e') => Action::PromptEnd,
+            KeyCode::Char('u') => Action::PromptClearToStart,
+            KeyCode::Char('w') => Action::PromptDeleteWord,
+            _ => Action::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Enter => Action::SshSubmit,
+        KeyCode::Esc => Action::CancelModal,
+        KeyCode::Down | KeyCode::Tab => Action::SshMove(1),
+        KeyCode::Up | KeyCode::BackTab => Action::SshMove(-1),
+        KeyCode::Backspace => Action::PromptBackspace,
+        KeyCode::Delete => Action::PromptDelete,
+        KeyCode::Left => Action::PromptLeft,
+        KeyCode::Right => Action::PromptRight,
+        KeyCode::Home => Action::PromptHome,
+        KeyCode::End => Action::PromptEnd,
+        KeyCode::Char(c) => Action::PromptChar(c),
+        _ => Action::None,
+    }
+}
+
 fn map_normal_key(key: KeyEvent) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
@@ -212,6 +246,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('~') => Action::GoHome,
         KeyCode::Char('.') => Action::ToggleHidden,
         KeyCode::Char('s') => Action::CycleSort,
+        KeyCode::Char('S') => Action::StartSshConnect,
         KeyCode::Char(' ') => Action::ToggleMark,
         KeyCode::Char('v') => Action::ClearMarks,
         KeyCode::Char('y') => Action::YankCopy,

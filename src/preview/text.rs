@@ -56,6 +56,20 @@ pub fn load_text_preview(path: &Path, cfg: &PreviewConfig) -> Result<TextPreview
         truncated = true;
     }
 
+    load_text_preview_from_bytes(path, buf, truncated, cfg)
+}
+
+pub fn load_text_preview_from_bytes(
+    path: &Path,
+    mut buf: Vec<u8>,
+    mut truncated: bool,
+    cfg: &PreviewConfig,
+) -> Result<TextPreviewOutcome> {
+    if buf.len() > cfg.max_bytes {
+        buf.truncate(cfg.max_bytes);
+        truncated = true;
+    }
+
     let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
     if buf[..sniff_len].contains(&0) {
         return Ok(TextPreviewOutcome::Binary);
@@ -77,11 +91,15 @@ pub fn load_text_preview(path: &Path, cfg: &PreviewConfig) -> Result<TextPreview
     };
 
     let res = syntax_resources();
-    let syntax = res
-        .syntax_set
-        .find_syntax_for_file(path)
-        .ok()
-        .flatten()
+    let syntax = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(|ext| res.syntax_set.find_syntax_by_extension(ext))
+        .or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| res.syntax_set.find_syntax_by_token(name))
+        })
         .or_else(|| {
             content
                 .lines()

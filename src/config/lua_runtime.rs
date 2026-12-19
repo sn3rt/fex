@@ -11,11 +11,11 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::config::{
     BarConfig, BarItem, BarSlot, BarSlotId, CliOverrides, Config, DragCommand, IconConfig,
-    ListConfig, PreviewConfig, StyledSegment, ThemeConfig, TitleAlignment, UiConfig,
+    ListConfig, PreviewConfig, SshConfig, StyledSegment, ThemeConfig, TitleAlignment, UiConfig,
     color_to_lua_string, default_config_root, executable_on_path, parse_bar_position,
     parse_bar_widget, parse_border_style, parse_color, parse_dir_size_mode, parse_drop_action,
-    parse_list_column, parse_pane_kind, parse_sort_mode, parse_theme_color_ref,
-    parse_title_alignment,
+    parse_list_column, parse_pane_kind, parse_sort_mode, parse_ssh_edit_mode,
+    parse_theme_color_ref, parse_title_alignment,
 };
 use crate::fs_entry::{FileEntry, FileKind, format_permissions, format_time};
 use crate::input::Action;
@@ -50,6 +50,8 @@ pub enum OpenHookOutcome {
 pub struct BarContext<'a> {
     pub cwd: &'a Path,
     pub cwd_short: String,
+    pub remote_host: Option<&'a str>,
+    pub remote_target: Option<String>,
     pub filter: Option<&'a str>,
     pub show_hidden: bool,
     pub sort_label: &'a str,
@@ -242,6 +244,7 @@ impl LuaRuntime {
         fex.set("ui", self.lua.create_table()?)?;
         fex.set("header", self.lua.create_table()?)?;
         fex.set("status", self.lua.create_table()?)?;
+        fex.set("ssh", self.lua.create_table()?)?;
 
         // Host commands that Lua callbacks can invoke to drive fex.
         let cmds_cd = Rc::clone(&self.pending_commands);
@@ -529,6 +532,9 @@ impl LuaRuntime {
                 &mut config.status,
                 &mut self.startup_warnings,
             )?;
+        }
+        if let Value::Table(ssh_tbl) = fex.get::<Value>("ssh")? {
+            read_ssh_config(&ssh_tbl, &mut config.ssh, &mut self.startup_warnings)?;
         }
 
         Ok(())
@@ -916,6 +922,41 @@ fn read_theme_config(
     Ok(())
 }
 
+fn read_ssh_config(tbl: &Table, ssh: &mut SshConfig, warnings: &mut Vec<String>) -> Result<()> {
+    if let Value::Table(hosts_tbl) = tbl.get::<Value>("hosts")? {
+        let mut hosts = Vec::new();
+        for raw in hosts_tbl.sequence_values::<String>().flatten() {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() && !hosts.contains(&trimmed) {
+                hosts.push(trimmed);
+            }
+        }
+        ssh.hosts = hosts;
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("max_preview_bytes")?
+        && n >= 0
+    {
+        ssh.max_preview_bytes = n as u64;
+    }
+    if let Value::Boolean(b) = tbl.get::<Value>("video_autoplay")? {
+        ssh.video_autoplay = b;
+    }
+    if let Value::String(s) = tbl.get::<Value>("edit_mode")? {
+        let raw = s.to_str()?;
+        if let Some(mode) = parse_ssh_edit_mode(&raw) {
+            ssh.edit_mode = mode;
+        } else {
+            warnings.push(format!("unknown fex.ssh.edit_mode value '{raw}'"));
+        }
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("control_persist")?
+        && n >= 0
+    {
+        ssh.control_persist = (n as u64).min(3600);
+    }
+    Ok(())
+}
+
 fn read_ui_config(tbl: &Table, ui: &mut UiConfig, warnings: &mut Vec<String>) -> Result<()> {
     if let Value::Table(panes_tbl) = tbl.get::<Value>("panes")? {
         let mut parsed = Vec::new();
@@ -1288,6 +1329,14 @@ fn build_bar_context_table(lua: &Lua, ctx: &BarContext<'_>) -> mlua::Result<Tabl
     let tbl = lua.create_table()?;
     tbl.set("cwd", ctx.cwd.to_string_lossy().into_owned())?;
     tbl.set("cwd_short", ctx.cwd_short.clone())?;
+    if let Some(host) = ctx.remote_host {
+        let rem = lua.create_table()?;
+        rem.set("host", host)?;
+        if let Some(ref target) = ctx.remote_target {
+            rem.set("target", target.as_str())?;
+        }
+        tbl.set("remote", rem)?;
+    }
     if let Some(q) = ctx.filter {
         tbl.set("filter", q)?;
     }
@@ -1688,6 +1737,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "copy_file" => Some(Action::CopyFile),
         "drag" | "drag_out" => Some(Action::DragOut),
         "subshell" | "shell" => Some(Action::Subshell),
+        "ssh" | "ssh_connect" => Some(Action::StartSshConnect),
+        "ssh_disconnect" => Some(Action::SshDisconnect),
         "toggle_video_playback" | "video_pause" => Some(Action::ToggleVideoPlayback),
         _ => None,
     }
@@ -2177,6 +2228,8 @@ end
         let ctx = BarContext {
             cwd: Path::new("/tmp/demo"),
             cwd_short: "/tmp/demo".to_string(),
+            remote_host: None,
+            remote_target: None,
             filter: None,
             show_hidden: false,
             sort_label: "name",
@@ -2217,5 +2270,69 @@ fex.status.right = function() return { { text = "reloaded" } } end
         let segs2 = fresh_eval.eval_slot(BarSlotId::StatusRight, &ctx).unwrap();
         assert_eq!(segs2.len(), 1);
         assert_eq!(segs2[0].text, "reloaded");
+    }
+
+    #[test]
+    fn parses_ssh_config_and_exposes_remote_in_bar_context() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r##"
+local fex = require("fex")
+fex.ssh = {
+  hosts = { "prod", "pi@10.0.0.5" },
+  max_preview_bytes = 1048576,
+  video_autoplay = true,
+  edit_mode = "remote",
+  control_persist = 120,
+}
+fex.status.left = function(ctx)
+  if ctx.remote then
+    return { { text = "SSH:" .. ctx.remote.host } }
+  end
+  return { { text = "LOCAL" } }
+end
+"##,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
+        assert_eq!(cfg.ssh.hosts, vec!["prod", "pi@10.0.0.5"]);
+        assert_eq!(cfg.ssh.max_preview_bytes, 1_048_576);
+        assert!(cfg.ssh.video_autoplay);
+        assert_eq!(cfg.ssh.edit_mode, crate::config::SshEditMode::Remote);
+        assert_eq!(cfg.ssh.control_persist, 120);
+
+        let eval = rt.bar_evaluator();
+        let ctx = BarContext {
+            cwd: Path::new("/etc"),
+            cwd_short: "prod:/etc".to_string(),
+            remote_host: Some("prod"),
+            remote_target: Some("alice@prod".to_string()),
+            filter: None,
+            show_hidden: false,
+            sort_label: "name",
+            count: 1,
+            total_count: 1,
+            index: Some(0),
+            marked_count: 0,
+            busy: false,
+            clipboard_mode: None,
+            clipboard_count: 0,
+            status_text: None,
+            status_is_error: false,
+            selected: None,
+            theme: &cfg.theme,
+        };
+        let segs = eval.eval_slot(BarSlotId::StatusLeft, &ctx).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "SSH:prod");
     }
 }

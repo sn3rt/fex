@@ -5,6 +5,7 @@ use std::io::{Cursor, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -13,32 +14,77 @@ use image::ImageFormat;
 use crate::config::{CliOverrides, DragCommand, executable_on_path};
 use crate::drop::paths_to_uri_list;
 use crate::fs_entry::FileKind;
+use crate::remote::SshSession;
 
-#[derive(Debug, Clone)]
-pub enum Clipboard {
-    Copy(Vec<PathBuf>),
-    Cut(Vec<PathBuf>),
+#[derive(Clone)]
+pub enum ClipboardOrigin {
+    Local,
+    Remote(Arc<SshSession>),
+}
+
+impl ClipboardOrigin {
+    pub fn remote_id(&self) -> Option<u64> {
+        match self {
+            Self::Local => None,
+            Self::Remote(s) => Some(s.id),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Clipboard {
+    pub is_cut: bool,
+    pub origin: ClipboardOrigin,
+    pub paths: Vec<PathBuf>,
 }
 
 impl Clipboard {
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Copy(v) | Self::Cut(v) => v.len(),
+    pub fn copy_local(paths: Vec<PathBuf>) -> Self {
+        Self {
+            is_cut: false,
+            origin: ClipboardOrigin::Local,
+            paths,
         }
+    }
+
+    pub fn cut_local(paths: Vec<PathBuf>) -> Self {
+        Self {
+            is_cut: true,
+            origin: ClipboardOrigin::Local,
+            paths,
+        }
+    }
+
+    pub fn copy_remote(session: Arc<SshSession>, paths: Vec<PathBuf>) -> Self {
+        Self {
+            is_cut: false,
+            origin: ClipboardOrigin::Remote(session),
+            paths,
+        }
+    }
+
+    pub fn cut_remote(session: Arc<SshSession>, paths: Vec<PathBuf>) -> Self {
+        Self {
+            is_cut: true,
+            origin: ClipboardOrigin::Remote(session),
+            paths,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.paths.is_empty()
     }
 
-    pub fn contains(&self, path: &Path) -> bool {
-        match self {
-            Self::Copy(v) | Self::Cut(v) => v.iter().any(|p| p == path),
-        }
+    pub fn contains_in_scope(&self, path: &Path, current_remote_id: Option<u64>) -> bool {
+        self.origin.remote_id() == current_remote_id && self.paths.iter().any(|p| p == path)
     }
 
     pub fn is_cut(&self) -> bool {
-        matches!(self, Self::Cut(_))
+        self.is_cut
     }
 }
 

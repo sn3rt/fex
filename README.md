@@ -15,6 +15,7 @@ A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`)
   - **Archives**: pure-Rust listing for `.zip`, `.tar`, and `.tar.gz`/`.tgz` (plus `tar -tf` fallback for `.xz`/`.zst`/`.bz2`).
 - **Async recursive directory sizes**: capped background calculation (same-filesystem, hardlink-deduplicated, cached per `(path, mtime)`), plus `D` for a full uncapped scan.
 - **Safe file operations & drag-and-drop**: FreeDesktop Trash by default (with permanent delete option), recursive copy/move with non-clobbering conflict names, single-item & `$EDITOR` bulk rename, copy path (`Y`), copy file/image to clipboard (`Ctrl-y`), built-in pure-Rust Wayland drag-out popup (`Ctrl-g` / `fex --drag`, styled directly from `fex.theme` / `lua/palette.lua` with image thumbnails), drop-into-terminal Copy/Move/Jump modal, subshell (`$`), and `--cwd-file` shell `cd`-on-exit support.
+- **Remote SSH / SFTP browsing** (zero install on the remote machine): press `S` to pick a host from `~/.ssh/config` (or launch `fex ssh://user@host/path` / `fex --ssh mybox`), browse & preview remote files, edit in your local `$EDITOR` with auto-upload on save, drop into a remote `$` subshell, and yank/paste (`y`/`x`/`p`) directly between local and remote machines.
 - **Lua 5.4 configuration & plugins**: vendored Lua 5.4 with registration-style `init.lua`, automatic theme/palette hot-reloading (`~/.config/fex` + `lua/palette.lua`, surviving atomic `mv` swaps without re-registering keys or hooks), and Neovim-style `runtimepath` (`plugin/`, `lua/`, `pack/*/start/*`, `after/`).
 
 ## Installation
@@ -75,6 +76,7 @@ nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
 | `P` | Play / pause inline video preview |
 | `.` | Toggle hidden files |
 | `s` | Cycle sort mode (`name`, `size`, `mtime`, `ext`) |
+| `S` | Connect / disconnect SSH remote host (`~/.ssh/config` picker or `user@host:/path`) |
 | `Space` / `v` | Toggle mark / clear marks |
 | `y` / `x` / `p` | Copy (yank) / cut / paste |
 | `Y` | Copy selected or marked path(s) to system clipboard (or OSC 52) |
