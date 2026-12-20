@@ -28,9 +28,10 @@ use crate::remote::SshSession;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// When a terminal does not advertise Kitty POSIX shared memory (`t=s`), inline
 /// Base64 frames travel over the PTY pipe. Capping the fallback dimension to 640px
-/// (combined with 24-bit RGB instead of 32-bit RGBA) reduces PTY traffic by ~5x so
-/// playback stays smooth even without shared memory.
+/// and 15 fps (combined with 24-bit RGB instead of 32-bit RGBA) reduces PTY traffic
+/// by ~5x so playback stays smooth even without shared memory.
 const INLINE_FALLBACK_MAX_DIM: u32 = 640;
+const INLINE_FALLBACK_MAX_FPS: u32 = 15;
 
 /// Fixed 24-bit Kitty image ID reused in-place across every live video frame.
 /// Reusing a single ID replaces the previous frame's texture atomically instead of
@@ -247,16 +248,11 @@ async fn stream_video_frames(
     render_size: Arc<AtomicU32>,
     frame_tx: mpsc::Sender<VideoFrame>,
 ) -> Result<()> {
-    let fps = cfg.video_fps.clamp(1, 30);
     let has_kitty_shm = picker.protocol_type() == ProtocolType::Kitty
         && picker
             .capabilities()
             .contains(&Capability::KittySharedMemory);
-    let max_dim = if picker.protocol_type() == ProtocolType::Kitty && !has_kitty_shm {
-        cfg.video_max_width.clamp(160, INLINE_FALLBACK_MAX_DIM)
-    } else {
-        cfg.video_max_width.clamp(160, 1920)
-    };
+    let (fps, max_dim) = effective_video_budget(&cfg, picker.protocol_type(), has_kitty_shm);
     let font = picker.font_size();
 
     loop {
@@ -279,6 +275,8 @@ async fn stream_video_frames(
                 .args([
                     "-v",
                     "error",
+                    "-hwaccel",
+                    "auto",
                     "-re",
                     "-i",
                     "pipe:0",
@@ -302,7 +300,16 @@ async fn stream_video_frames(
                 .spawn()?
         } else {
             Command::new("ffmpeg")
-                .args(["-v", "error", "-re", "-stream_loop", "-1", "-i"])
+                .args([
+                    "-v",
+                    "error",
+                    "-hwaccel",
+                    "auto",
+                    "-re",
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                ])
                 .arg(&path)
                 .args([
                     "-an",
@@ -372,6 +379,22 @@ async fn stream_video_frames(
     }
 
     Ok(())
+}
+
+fn effective_video_budget(
+    cfg: &PreviewConfig,
+    proto: ProtocolType,
+    has_kitty_shm: bool,
+) -> (u32, u32) {
+    let base_fps = cfg.video_fps.clamp(1, 60);
+    if proto == ProtocolType::Kitty && !has_kitty_shm {
+        (
+            base_fps.min(INLINE_FALLBACK_MAX_FPS),
+            cfg.video_max_width.clamp(160, INLINE_FALLBACK_MAX_DIM),
+        )
+    } else {
+        (base_fps, cfg.video_max_width.clamp(160, 1920))
+    }
 }
 
 fn compute_target_pixels(
@@ -1177,5 +1200,33 @@ mod tests {
         drop(frame2);
         assert!(path2.exists());
         let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn video_budget_uses_full_fps_and_res_with_shm_and_throttles_base64_fallback() {
+        let cfg = PreviewConfig::default();
+        assert_eq!(cfg.video_fps, 30);
+        assert_eq!(
+            effective_video_budget(&cfg, ProtocolType::Kitty, true),
+            (30, 1280)
+        );
+        assert_eq!(
+            effective_video_budget(&cfg, ProtocolType::Kitty, false),
+            (15, 640)
+        );
+
+        let hi = PreviewConfig {
+            video_fps: 60,
+            video_max_width: 1920,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_video_budget(&hi, ProtocolType::Kitty, true),
+            (60, 1920)
+        );
+        assert_eq!(
+            effective_video_budget(&hi, ProtocolType::Kitty, false),
+            (15, 640)
+        );
     }
 }

@@ -862,7 +862,7 @@ fn read_preview_config(tbl: &Table, preview: &mut PreviewConfig) -> Result<()> {
     if let Value::Integer(n) = tbl.get::<Value>("video_fps")?
         && n > 0
     {
-        preview.video_fps = (n as u32).clamp(1, 30);
+        preview.video_fps = (n as u32).clamp(1, 60);
     }
     if let Value::Integer(n) = tbl.get::<Value>("video_max_width")?
         && n > 0

@@ -25,7 +25,7 @@ impl Default for PreviewConfig {
             debounce_ms: 35,
             syntax_theme: "base16-ocean.dark".to_string(),
             video_autoplay: true,
-            video_fps: 15,
+            video_fps: 30,
             video_max_width: 1280,
         }
     }

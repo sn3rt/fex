@@ -33,7 +33,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
-use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -77,6 +77,10 @@ struct Cli {
     /// Launch the built-in Wayland drag-and-drop popup for the given path(s)
     #[arg(long)]
     drag: bool,
+
+    /// Probe terminal graphics capabilities (including Kitty /dev/shm support) and exit
+    #[arg(long)]
+    check_graphics: bool,
 
     /// With --drag, keep the popup open after dropping instead of auto-closing
     #[arg(long)]
@@ -222,9 +226,47 @@ impl Drop for TerminalInput {
     }
 }
 
+fn query_terminal_picker() -> Picker {
+    let mut query_opts = QueryStdioOptions::default();
+    #[cfg(not(windows))]
+    {
+        query_opts.kitty_shared_memory_object = QueryStdioOptions::probe_kitty_smo();
+    }
+    Picker::from_query_stdio_with_options(query_opts).unwrap_or_else(|_| Picker::halfblocks())
+}
+
+fn run_check_graphics() -> Result<()> {
+    enable_raw_mode().context("failed to enable raw mode")?;
+    let picker = query_terminal_picker();
+    let _ = disable_raw_mode();
+
+    let proto = picker.protocol_type();
+    let font = picker.font_size();
+    let caps = picker.capabilities();
+    let has_shm = caps.contains(&Capability::KittySharedMemory);
+    let mode = match (proto, has_shm) {
+        (ProtocolType::Kitty, true) => "kitty-shm (/dev/shm, full res, up to 60 fps)",
+        (ProtocolType::Kitty, false) => "kitty-base64 (inline PTY fallback, capped 640px / 15 fps)",
+        (ProtocolType::Sixel, _) => "sixel",
+        (ProtocolType::Iterm2, _) => "iterm2",
+        (ProtocolType::Halfblocks, _) => "halfblocks",
+    };
+    println!("protocol: {proto:?}");
+    println!("cell_size: {}x{} px", font.width, font.height);
+    println!("tmux: {}", picker.tmux_detected());
+    println!("kitty_shm: {}", if has_shm { "yes" } else { "no" });
+    println!("video_path: {mode}");
+    println!("capabilities: {caps:?}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if cli.check_graphics {
+        return run_check_graphics();
+    }
 
     let sort_override = match cli.sort {
         Some(ref raw) => Some(parse_sort_mode(raw).ok_or_else(|| {
@@ -284,13 +326,7 @@ async fn main() -> Result<()> {
     // Query terminal graphics protocol (Kitty / Sixel / iTerm2) and POSIX shared-memory
     // transfer support (`t=s`) after entering raw mode; gracefully fall back to Unicode
     // half-blocks if unsupported or unresponsive.
-    let mut query_opts = QueryStdioOptions::default();
-    #[cfg(not(windows))]
-    {
-        query_opts.kitty_shared_memory_object = QueryStdioOptions::probe_kitty_smo();
-    }
-    let picker =
-        Picker::from_query_stdio_with_options(query_opts).unwrap_or_else(|_| Picker::halfblocks());
+    let picker = query_terminal_picker();
 
     let final_cwd = run_app(
         &mut terminal,
