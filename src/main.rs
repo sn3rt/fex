@@ -32,6 +32,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -280,9 +281,16 @@ async fn main() -> Result<()> {
     install_panic_hook();
     let mut terminal = setup_terminal(config.mouse)?;
 
-    // Query terminal graphics protocol (Kitty / Sixel / iTerm2) after entering raw mode;
-    // gracefully fall back to Unicode half-blocks if unsupported or unresponsive.
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    // Query terminal graphics protocol (Kitty / Sixel / iTerm2) and POSIX shared-memory
+    // transfer support (`t=s`) after entering raw mode; gracefully fall back to Unicode
+    // half-blocks if unsupported or unresponsive.
+    let mut query_opts = QueryStdioOptions::default();
+    #[cfg(not(windows))]
+    {
+        query_opts.kitty_shared_memory_object = QueryStdioOptions::probe_kitty_smo();
+    }
+    let picker =
+        Picker::from_query_stdio_with_options(query_opts).unwrap_or_else(|_| Picker::halfblocks());
 
     let final_cwd = run_app(
         &mut terminal,
@@ -458,6 +466,9 @@ async fn run_app(
             let _ = terminal
                 .backend_mut()
                 .write_all(kitty_delete_video_seq(is_tmux).as_bytes());
+        }
+        if let Some(seq) = app.take_pending_video_transmit() {
+            let _ = terminal.backend_mut().write_all(seq.as_bytes());
         }
         let mut draw_bar_err = None;
         let draw_res = terminal

@@ -8,13 +8,12 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
-use ratatui_image::protocol::Protocol;
 
 use crate::config::{Config, DirSizeMode, PaneKind};
 use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
 use crate::fs_entry::{FileEntry, FileKind, SortMode, read_dir_entries, sort_entries};
 use crate::ops::Clipboard;
-use crate::preview::video_player::{VideoCommand, VideoFrame, pack_size};
+use crate::preview::video_player::{VideoCommand, VideoFrame, VideoFrameContent, pack_size};
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
 use crate::prompt::PromptState;
 use crate::remote::SshSession;
@@ -223,7 +222,7 @@ pub struct App {
     pub preview_scroll: u16,
     pub preview_generation: u64,
     pub preview_render_size: Arc<AtomicU32>,
-    pub video_frame: Option<Protocol>,
+    pub video_frame: Option<VideoFrameContent>,
     pub video_playing: bool,
     pub status: Option<StatusMessage>,
     pub should_quit: bool,
@@ -759,7 +758,13 @@ impl App {
         if frame.generation != self.preview_generation || !self.video_playing {
             return;
         }
-        self.video_frame = Some(frame.protocol);
+        self.video_frame = Some(frame.content);
+    }
+
+    pub fn take_pending_video_transmit(&mut self) -> Option<String> {
+        self.video_frame
+            .as_mut()
+            .and_then(VideoFrameContent::take_transmit_seq)
     }
 
     pub fn apply_preview_result(&mut self, result: PreviewResult) {

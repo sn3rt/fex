@@ -19,7 +19,7 @@ use crate::fs_entry::{
 };
 use crate::preview::PreviewContent;
 use crate::preview::media::format_duration;
-use crate::preview::video_player::pack_size;
+use crate::preview::video_player::{KittyVideoWidget, VideoFrameContent, pack_size};
 use crate::prompt::PromptState;
 
 pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -> Option<String> {
@@ -1031,6 +1031,17 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usiz
     frame.render_stateful_widget(list, area, &mut app.list_state);
 }
 
+fn render_live_video_frame(frame: &mut Frame, live: &VideoFrameContent, area: Rect) {
+    match live {
+        VideoFrameContent::KittyDirect(kitty) => {
+            frame.render_widget(KittyVideoWidget::new(kitty.cell_size), area);
+        }
+        VideoFrameContent::Protocol(proto) => {
+            frame.render_widget(Image::new(proto), area);
+        }
+    }
+}
+
 fn render_preview(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize) {
     let selected_name = app
         .selected_entry()
@@ -1107,7 +1118,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize)
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Min(3), Constraint::Length(1)])
                     .split(inner);
-                frame.render_widget(Image::new(live), chunks[0]);
+                render_live_video_frame(frame, live, chunks[0]);
                 let badge = Paragraph::new(Line::from(vec![
                     Span::styled(
                         " ▶ PLAYING ",
@@ -1200,7 +1211,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize)
                         .split(inner);
 
                     if let Some(live) = live_video_frame {
-                        frame.render_widget(Image::new(live), chunks[0]);
+                        render_live_video_frame(frame, live, chunks[0]);
                     } else if let Some(proto) = protocol {
                         let image_widget = StatefulImage::default().resize(Resize::Scale(None));
                         frame.render_stateful_widget(image_widget, chunks[0], proto);

@@ -1,15 +1,22 @@
+use std::fmt::Write as _;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use image::{DynamicImage, RgbImage, RgbaImage};
-use ratatui::layout::Size;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use image::{DynamicImage, RgbImage};
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::layout::{Rect, Size};
+use ratatui::style::Color;
+use ratatui::widgets::Widget;
 use ratatui_image::Resize;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
-use ratatui_image::protocol::{Protocol, kitty::Kitty};
+use ratatui_image::protocol::Protocol;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -19,11 +26,23 @@ use crate::config::{PreviewConfig, executable_on_path};
 use crate::remote::SshSession;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// When a terminal does not advertise Kitty POSIX shared memory (`t=s`), inline
+/// Base64 frames travel over the PTY pipe. Capping the fallback dimension to 640px
+/// (combined with 24-bit RGB instead of 32-bit RGBA) reduces PTY traffic by ~5x so
+/// playback stays smooth even without shared memory.
+const INLINE_FALLBACK_MAX_DIM: u32 = 640;
 
 /// Fixed 24-bit Kitty image ID reused in-place across every live video frame.
 /// Reusing a single ID replaces the previous frame's texture atomically instead of
 /// accumulating hundreds of leaked images until the terminal evicts textures.
 pub const VIDEO_KITTY_ID: u32 = 0x007F_0001;
+
+/// Unicode placeholder character reserved by the Kitty graphics protocol.
+const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
+const UNIT_WIDTH: CellDiffOption = CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap());
+
+#[cfg(target_os = "linux")]
+static SHM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn kitty_delete_video_seq(is_tmux: bool) -> String {
     if is_tmux {
@@ -43,9 +62,102 @@ pub enum VideoCommand {
     Stop,
 }
 
+/// Decoded live video frame ready to render.
 pub struct VideoFrame {
     pub generation: u64,
-    pub protocol: Protocol,
+    pub content: VideoFrameContent,
+}
+
+/// Rendered representation of a live video frame.
+pub enum VideoFrameContent {
+    /// Direct Kitty graphics frame: the transmit escape sequence is written
+    /// straight to stdout inside DEC Mode 2026 synchronized output (never copied
+    /// into ratatui's cell buffer), while the widget only emits lightweight
+    /// Unicode placeholder cells that diff to zero bytes on subsequent frames.
+    KittyDirect(KittyVideoFrame),
+    /// Non-Kitty fallback (Sixel, iTerm2, Halfblocks, or non-Linux Kitty SHM).
+    Protocol(Protocol),
+}
+
+impl VideoFrameContent {
+    pub fn take_transmit_seq(&mut self) -> Option<String> {
+        match self {
+            Self::KittyDirect(frame) => frame.take_transmit_seq(),
+            Self::Protocol(_) => None,
+        }
+    }
+}
+
+pub struct KittyVideoFrame {
+    pub cell_size: Size,
+    transmit_seq: Option<String>,
+    #[cfg(target_os = "linux")]
+    shm_cleanup_path: Option<PathBuf>,
+}
+
+impl KittyVideoFrame {
+    pub fn take_transmit_seq(&mut self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            // Once we actually write the `t=s` transmit sequence to stdout, the
+            // terminal owns and unlinks the shared-memory object.
+            self.shm_cleanup_path = None;
+        }
+        self.transmit_seq.take()
+    }
+}
+
+impl Drop for KittyVideoFrame {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(path) = self.shm_cleanup_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Lightweight ratatui widget that draws only the Kitty Unicode placeholder grid
+/// for `VIDEO_KITTY_ID`. Because cell symbols remain identical from frame to frame,
+/// ratatui's buffer diff emits zero cell redraws while the video plays.
+pub struct KittyVideoWidget {
+    cell_size: Size,
+}
+
+impl KittyVideoWidget {
+    pub fn new(cell_size: Size) -> Self {
+        Self { cell_size }
+    }
+}
+
+impl Widget for KittyVideoWidget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let [id_extra, id_r, id_g, id_b] = VIDEO_KITTY_ID.to_be_bytes();
+        let fg = Color::Rgb(id_r, id_g, id_b);
+        let id_extra = u16::from(id_extra);
+
+        let max = KITTY_DIACRITICS.len() as u16;
+        let width = area.width.min(self.cell_size.width).min(max);
+        let height = area.height.min(self.cell_size.height).min(max);
+
+        let mut symbol = String::with_capacity(16);
+        for y in 0..height {
+            for x in 0..width {
+                let Some(cell) = buf.cell_mut((area.left() + x, area.top() + y)) else {
+                    continue;
+                };
+                symbol.clear();
+                symbol.push(KITTY_PLACEHOLDER);
+                if x == 0 {
+                    symbol.push(kitty_diacritic(y));
+                    symbol.push(kitty_diacritic(0));
+                    symbol.push(kitty_diacritic(id_extra));
+                }
+                cell.set_symbol(&symbol)
+                    .set_fg(fg)
+                    .set_diff_option(UNIT_WIDTH);
+            }
+        }
+    }
 }
 
 pub fn pack_size(w: u16, h: u16) -> u32 {
@@ -67,8 +179,8 @@ pub fn spawn_video_player(
     mpsc::Receiver<VideoFrame>,
 ) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<VideoCommand>();
-    // Bounded to 1 frame in flight so the decoder paces cleanly and never leaks
-    // untransmitted Kitty SHM frames when the UI is busy.
+    // Bounded to 1 frame in flight so the decoder paces cleanly and never piles
+    // up untransmitted frames when the UI is busy.
     let (frame_tx, frame_rx) = mpsc::channel::<VideoFrame>(1);
 
     tokio::spawn(async move {
@@ -136,7 +248,15 @@ async fn stream_video_frames(
     frame_tx: mpsc::Sender<VideoFrame>,
 ) -> Result<()> {
     let fps = cfg.video_fps.clamp(1, 30);
-    let max_dim = cfg.video_max_width.clamp(160, 1920);
+    let has_kitty_shm = picker.protocol_type() == ProtocolType::Kitty
+        && picker
+            .capabilities()
+            .contains(&Capability::KittySharedMemory);
+    let max_dim = if picker.protocol_type() == ProtocolType::Kitty && !has_kitty_shm {
+        cfg.video_max_width.clamp(160, INLINE_FALLBACK_MAX_DIM)
+    } else {
+        cfg.video_max_width.clamp(160, 1920)
+    };
     let font = picker.font_size();
 
     loop {
@@ -220,16 +340,16 @@ async fn stream_video_frames(
             }
 
             let picker_for_frame = picker.clone();
-            let protocol_res = tokio::task::spawn_blocking(move || {
+            let frame_res = tokio::task::spawn_blocking(move || {
                 encode_video_frame(&picker_for_frame, width, height, rgb_bytes, current_size)
             })
             .await;
 
-            if let Ok(Ok(protocol)) = protocol_res
+            if let Ok(Ok(content)) = frame_res
                 && frame_tx
                     .send(VideoFrame {
                         generation,
-                        protocol,
+                        content,
                     })
                     .await
                     .is_err()
@@ -273,7 +393,7 @@ fn encode_video_frame(
     height: u32,
     rgb_bytes: Vec<u8>,
     pane_size: Size,
-) -> Result<Protocol> {
+) -> Result<VideoFrameContent> {
     if picker.protocol_type() == ProtocolType::Kitty {
         let font = picker.font_size();
         let font_w = u32::from(font.width).max(1);
@@ -288,30 +408,164 @@ fn encode_video_frame(
         let cell_h = scaled_h.div_ceil(font_h).clamp(1, pane_size.height as u32) as u16;
         let cell_size = Size::new(cell_w, cell_h);
 
-        // Pad the raw RGB frame with transparent pixels to match the cell box's exact
-        // aspect ratio so Kitty/forn scales it on the GPU with zero aspect distortion
-        // and zero CPU image resampling.
         let box_w = u32::from(cell_w) * font_w;
         let box_h = u32::from(cell_h) * font_h;
         let (pad_w, pad_h) = aspect_padded_dims(width, height, box_w, box_h);
-        let rgba = pack_rgb_into_padded_rgba(&rgb_bytes, width, height, pad_w, pad_h)?;
         let caps = picker.capabilities();
-        let kitty = Kitty::new(
-            DynamicImage::ImageRgba8(rgba),
+        let is_tmux = picker.tmux_detected();
+
+        #[cfg(target_os = "linux")]
+        if caps.contains(&Capability::KittySharedMemory) {
+            let rgba = pack_rgb_into_padded_rgba_bytes(&rgb_bytes, width, height, pad_w, pad_h)?;
+            if let Ok(frame) = encode_kitty_shm_video_frame(&rgba, pad_w, pad_h, cell_size, is_tmux)
+            {
+                return Ok(VideoFrameContent::KittyDirect(frame));
+            }
+        }
+
+        // Non-SHM fallback: transmit 24-bit RGB directly (`f=24`, 25% smaller than
+        // RGBA) straight to stdout instead of going through `DynamicImage::to_rgba8`
+        // + ratatui cell-buffer copies.
+        #[cfg(not(target_os = "linux"))]
+        if caps.contains(&Capability::KittySharedMemory) {
+            let rgba = pack_rgb_into_padded_rgba_bytes(&rgb_bytes, width, height, pad_w, pad_h)?;
+            let rgba_img = image::RgbaImage::from_raw(pad_w, pad_h, rgba)
+                .ok_or_else(|| anyhow::anyhow!("failed to construct padded RGBA frame"))?;
+            let kitty = ratatui_image::protocol::kitty::Kitty::new(
+                DynamicImage::ImageRgba8(rgba_img),
+                cell_size,
+                VIDEO_KITTY_ID,
+                is_tmux,
+                caps.contains(&Capability::KittyCompression),
+                true,
+            )?;
+            return Ok(VideoFrameContent::Protocol(Protocol::Kitty(kitty)));
+        }
+
+        let padded_rgb = pack_rgb_into_padded_rgb_bytes(&rgb_bytes, width, height, pad_w, pad_h)?;
+        let transmit_seq =
+            build_kitty_rgb_base64_seq(&padded_rgb, pad_w, pad_h, cell_size, is_tmux);
+        return Ok(VideoFrameContent::KittyDirect(KittyVideoFrame {
             cell_size,
-            VIDEO_KITTY_ID,
-            picker.tmux_detected(),
-            caps.contains(&Capability::KittyCompression),
-            caps.contains(&Capability::KittySharedMemory),
-        )?;
-        return Ok(Protocol::Kitty(kitty));
+            transmit_seq: Some(transmit_seq),
+            #[cfg(target_os = "linux")]
+            shm_cleanup_path: None,
+        }));
     }
 
     let Some(rgb) = RgbImage::from_raw(width, height, rgb_bytes) else {
         bail!("invalid RGB frame buffer length");
     };
     let dyn_img = DynamicImage::ImageRgb8(rgb);
-    Ok(picker.new_protocol(dyn_img, pane_size, Resize::Scale(None))?)
+    Ok(VideoFrameContent::Protocol(picker.new_protocol(
+        dyn_img,
+        pane_size,
+        Resize::Scale(None),
+    )?))
+}
+
+#[cfg(target_os = "linux")]
+fn encode_kitty_shm_video_frame(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    cell_size: Size,
+    is_tmux: bool,
+) -> Result<KittyVideoFrame> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let seq = SHM_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let shm_file = format!("fex-v-{pid}-{seq}");
+    let shm_name = format!("/{shm_file}");
+    let shm_path = PathBuf::from("/dev/shm").join(&shm_file);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&shm_path)?;
+    if let Err(err) = file.write_all(rgba) {
+        drop(file);
+        let _ = std::fs::remove_file(&shm_path);
+        return Err(err.into());
+    }
+    drop(file);
+
+    let transmit_seq = build_kitty_shm_seq(&shm_name, width, height, cell_size, is_tmux);
+    Ok(KittyVideoFrame {
+        cell_size,
+        transmit_seq: Some(transmit_seq),
+        shm_cleanup_path: Some(shm_path),
+    })
+}
+
+fn tmux_wrappers(is_tmux: bool) -> (&'static str, &'static str, &'static str) {
+    if is_tmux {
+        ("\x1bPtmux;", "\x1b\x1b", "\x1b\\")
+    } else {
+        ("", "\x1b", "")
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_kitty_shm_seq(
+    shm_name: &str,
+    width: u32,
+    height: u32,
+    cell_size: Size,
+    is_tmux: bool,
+) -> String {
+    let (start, escape, end) = tmux_wrappers(is_tmux);
+    let mut seq = String::with_capacity(128);
+    seq.push_str(start);
+    let _ = write!(
+        seq,
+        "{escape}_Gq=2,i={VIDEO_KITTY_ID},a=T,U=1,f=32,t=s,s={width},v={height},c={},r={},m=0;",
+        cell_size.width, cell_size.height
+    );
+    BASE64_STANDARD.encode_string(shm_name.as_bytes(), &mut seq);
+    let _ = write!(seq, "{escape}\\");
+    seq.push_str(end);
+    seq
+}
+
+fn build_kitty_rgb_base64_seq(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    cell_size: Size,
+    is_tmux: bool,
+) -> String {
+    const CHARS_PER_CHUNK: usize = 4096;
+    const RAW_CHUNK_BYTES: usize = (CHARS_PER_CHUNK / 4) * 3;
+
+    let (start, escape, end) = tmux_wrappers(is_tmux);
+    let chunks = rgb.chunks(RAW_CHUNK_BYTES);
+    let chunk_count = chunks.len().max(1);
+    let reserve = chunk_count * (CHARS_PER_CHUNK + 24) + 96;
+    let mut seq = String::with_capacity(reserve);
+
+    for (idx, chunk) in chunks.enumerate() {
+        seq.push_str(start);
+        if idx == 0 {
+            let _ = write!(
+                seq,
+                "{escape}_Gq=2,i={VIDEO_KITTY_ID},a=T,U=1,f=24,t=d,s={width},v={height},c={},r={},",
+                cell_size.width, cell_size.height
+            );
+        } else {
+            let _ = write!(seq, "{escape}_Gq=2,");
+        }
+        let more = u8::from(idx + 1 < chunk_count);
+        let _ = write!(seq, "m={more};");
+        BASE64_STANDARD.encode_string(chunk, &mut seq);
+        let _ = write!(seq, "{escape}\\");
+        seq.push_str(end);
+    }
+
+    seq
 }
 
 fn aspect_padded_dims(img_w: u32, img_h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
@@ -329,13 +583,13 @@ fn aspect_padded_dims(img_w: u32, img_h: u32, box_w: u32, box_h: u32) -> (u32, u
     }
 }
 
-fn pack_rgb_into_padded_rgba(
+fn pack_rgb_into_padded_rgba_bytes(
     rgb: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-) -> Result<RgbaImage> {
+) -> Result<Vec<u8>> {
     let expected = (src_w as usize) * (src_h as usize) * 3;
     if rgb.len() != expected || dst_w < src_w || dst_h < src_h {
         bail!("invalid frame dimensions for RGBA packing");
@@ -358,8 +612,32 @@ fn pack_rgb_into_padded_rgba(
             px_out[3] = 255;
         }
     }
-    RgbaImage::from_raw(dst_w, dst_h, out)
-        .ok_or_else(|| anyhow::anyhow!("failed to construct padded RGBA frame"))
+    Ok(out)
+}
+
+fn pack_rgb_into_padded_rgb_bytes(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
+    let expected = (src_w as usize) * (src_h as usize) * 3;
+    if rgb.len() != expected || dst_w < src_w || dst_h < src_h {
+        bail!("invalid frame dimensions for RGB packing");
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(rgb.to_vec());
+    }
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+    let src_stride = (src_w as usize) * 3;
+    let dst_stride = (dst_w as usize) * 3;
+    for y in 0..(src_h as usize) {
+        let src_row = &rgb[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut out[y * dst_stride..y * dst_stride + src_stride];
+        dst_row.copy_from_slice(src_row);
+    }
+    Ok(out)
 }
 
 /// Parses a single binary PPM (`P6`) frame from an async buffered stream.
@@ -444,6 +722,314 @@ async fn read_ppm_token<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Resu
 
     Ok(Some(String::from_utf8(token)?))
 }
+
+#[inline]
+fn kitty_diacritic(index: u16) -> char {
+    *KITTY_DIACRITICS
+        .get(usize::from(index))
+        .unwrap_or(&KITTY_DIACRITICS[0])
+}
+
+/// Official Kitty Unicode placeholder row/column diacritic table.
+static KITTY_DIACRITICS: [char; 297] = [
+    '\u{305}',
+    '\u{30D}',
+    '\u{30E}',
+    '\u{310}',
+    '\u{312}',
+    '\u{33D}',
+    '\u{33E}',
+    '\u{33F}',
+    '\u{346}',
+    '\u{34A}',
+    '\u{34B}',
+    '\u{34C}',
+    '\u{350}',
+    '\u{351}',
+    '\u{352}',
+    '\u{357}',
+    '\u{35B}',
+    '\u{363}',
+    '\u{364}',
+    '\u{365}',
+    '\u{366}',
+    '\u{367}',
+    '\u{368}',
+    '\u{369}',
+    '\u{36A}',
+    '\u{36B}',
+    '\u{36C}',
+    '\u{36D}',
+    '\u{36E}',
+    '\u{36F}',
+    '\u{483}',
+    '\u{484}',
+    '\u{485}',
+    '\u{486}',
+    '\u{487}',
+    '\u{592}',
+    '\u{593}',
+    '\u{594}',
+    '\u{595}',
+    '\u{597}',
+    '\u{598}',
+    '\u{599}',
+    '\u{59C}',
+    '\u{59D}',
+    '\u{59E}',
+    '\u{59F}',
+    '\u{5A0}',
+    '\u{5A1}',
+    '\u{5A8}',
+    '\u{5A9}',
+    '\u{5AB}',
+    '\u{5AC}',
+    '\u{5AF}',
+    '\u{5C4}',
+    '\u{610}',
+    '\u{611}',
+    '\u{612}',
+    '\u{613}',
+    '\u{614}',
+    '\u{615}',
+    '\u{616}',
+    '\u{617}',
+    '\u{657}',
+    '\u{658}',
+    '\u{659}',
+    '\u{65A}',
+    '\u{65B}',
+    '\u{65D}',
+    '\u{65E}',
+    '\u{6D6}',
+    '\u{6D7}',
+    '\u{6D8}',
+    '\u{6D9}',
+    '\u{6DA}',
+    '\u{6DB}',
+    '\u{6DC}',
+    '\u{6DF}',
+    '\u{6E0}',
+    '\u{6E1}',
+    '\u{6E2}',
+    '\u{6E4}',
+    '\u{6E7}',
+    '\u{6E8}',
+    '\u{6EB}',
+    '\u{6EC}',
+    '\u{730}',
+    '\u{732}',
+    '\u{733}',
+    '\u{735}',
+    '\u{736}',
+    '\u{73A}',
+    '\u{73D}',
+    '\u{73F}',
+    '\u{740}',
+    '\u{741}',
+    '\u{743}',
+    '\u{745}',
+    '\u{747}',
+    '\u{749}',
+    '\u{74A}',
+    '\u{7EB}',
+    '\u{7EC}',
+    '\u{7ED}',
+    '\u{7EE}',
+    '\u{7EF}',
+    '\u{7F0}',
+    '\u{7F1}',
+    '\u{7F3}',
+    '\u{816}',
+    '\u{817}',
+    '\u{818}',
+    '\u{819}',
+    '\u{81B}',
+    '\u{81C}',
+    '\u{81D}',
+    '\u{81E}',
+    '\u{81F}',
+    '\u{820}',
+    '\u{821}',
+    '\u{822}',
+    '\u{823}',
+    '\u{825}',
+    '\u{826}',
+    '\u{827}',
+    '\u{829}',
+    '\u{82A}',
+    '\u{82B}',
+    '\u{82C}',
+    '\u{82D}',
+    '\u{951}',
+    '\u{953}',
+    '\u{954}',
+    '\u{F82}',
+    '\u{F83}',
+    '\u{F86}',
+    '\u{F87}',
+    '\u{135D}',
+    '\u{135E}',
+    '\u{135F}',
+    '\u{17DD}',
+    '\u{193A}',
+    '\u{1A17}',
+    '\u{1A75}',
+    '\u{1A76}',
+    '\u{1A77}',
+    '\u{1A78}',
+    '\u{1A79}',
+    '\u{1A7A}',
+    '\u{1A7B}',
+    '\u{1A7C}',
+    '\u{1B6B}',
+    '\u{1B6D}',
+    '\u{1B6E}',
+    '\u{1B6F}',
+    '\u{1B70}',
+    '\u{1B71}',
+    '\u{1B72}',
+    '\u{1B73}',
+    '\u{1CD0}',
+    '\u{1CD1}',
+    '\u{1CD2}',
+    '\u{1CDA}',
+    '\u{1CDB}',
+    '\u{1CE0}',
+    '\u{1DC0}',
+    '\u{1DC1}',
+    '\u{1DC3}',
+    '\u{1DC4}',
+    '\u{1DC5}',
+    '\u{1DC6}',
+    '\u{1DC7}',
+    '\u{1DC8}',
+    '\u{1DC9}',
+    '\u{1DCB}',
+    '\u{1DCC}',
+    '\u{1DD1}',
+    '\u{1DD2}',
+    '\u{1DD3}',
+    '\u{1DD4}',
+    '\u{1DD5}',
+    '\u{1DD6}',
+    '\u{1DD7}',
+    '\u{1DD8}',
+    '\u{1DD9}',
+    '\u{1DDA}',
+    '\u{1DDB}',
+    '\u{1DDC}',
+    '\u{1DDD}',
+    '\u{1DDE}',
+    '\u{1DDF}',
+    '\u{1DE0}',
+    '\u{1DE1}',
+    '\u{1DE2}',
+    '\u{1DE3}',
+    '\u{1DE4}',
+    '\u{1DE5}',
+    '\u{1DE6}',
+    '\u{1DFE}',
+    '\u{20D0}',
+    '\u{20D1}',
+    '\u{20D4}',
+    '\u{20D5}',
+    '\u{20D6}',
+    '\u{20D7}',
+    '\u{20DB}',
+    '\u{20DC}',
+    '\u{20E1}',
+    '\u{20E7}',
+    '\u{20E9}',
+    '\u{20F0}',
+    '\u{2CEF}',
+    '\u{2CF0}',
+    '\u{2CF1}',
+    '\u{2DE0}',
+    '\u{2DE1}',
+    '\u{2DE2}',
+    '\u{2DE3}',
+    '\u{2DE4}',
+    '\u{2DE5}',
+    '\u{2DE6}',
+    '\u{2DE7}',
+    '\u{2DE8}',
+    '\u{2DE9}',
+    '\u{2DEA}',
+    '\u{2DEB}',
+    '\u{2DEC}',
+    '\u{2DED}',
+    '\u{2DEE}',
+    '\u{2DEF}',
+    '\u{2DF0}',
+    '\u{2DF1}',
+    '\u{2DF2}',
+    '\u{2DF3}',
+    '\u{2DF4}',
+    '\u{2DF5}',
+    '\u{2DF6}',
+    '\u{2DF7}',
+    '\u{2DF8}',
+    '\u{2DF9}',
+    '\u{2DFA}',
+    '\u{2DFB}',
+    '\u{2DFC}',
+    '\u{2DFD}',
+    '\u{2DFE}',
+    '\u{2DFF}',
+    '\u{A66F}',
+    '\u{A67C}',
+    '\u{A67D}',
+    '\u{A6F0}',
+    '\u{A6F1}',
+    '\u{A8E0}',
+    '\u{A8E1}',
+    '\u{A8E2}',
+    '\u{A8E3}',
+    '\u{A8E4}',
+    '\u{A8E5}',
+    '\u{A8E6}',
+    '\u{A8E7}',
+    '\u{A8E8}',
+    '\u{A8E9}',
+    '\u{A8EA}',
+    '\u{A8EB}',
+    '\u{A8EC}',
+    '\u{A8ED}',
+    '\u{A8EE}',
+    '\u{A8EF}',
+    '\u{A8F0}',
+    '\u{A8F1}',
+    '\u{AAB0}',
+    '\u{AAB2}',
+    '\u{AAB3}',
+    '\u{AAB7}',
+    '\u{AAB8}',
+    '\u{AABE}',
+    '\u{AABF}',
+    '\u{AAC1}',
+    '\u{FE20}',
+    '\u{FE21}',
+    '\u{FE22}',
+    '\u{FE23}',
+    '\u{FE24}',
+    '\u{FE25}',
+    '\u{FE26}',
+    '\u{10A0F}',
+    '\u{10A38}',
+    '\u{1D185}',
+    '\u{1D186}',
+    '\u{1D187}',
+    '\u{1D188}',
+    '\u{1D189}',
+    '\u{1D1AA}',
+    '\u{1D1AB}',
+    '\u{1D1AC}',
+    '\u{1D1AD}',
+    '\u{1D242}',
+    '\u{1D243}',
+    '\u{1D244}',
+];
 
 #[cfg(test)]
 mod tests {
@@ -533,10 +1119,63 @@ mod tests {
         assert_eq!(ph, 726);
 
         let rgb = vec![10, 20, 30, 40, 50, 60]; // 2x1
-        let rgba = pack_rgb_into_padded_rgba(&rgb, 2, 1, 2, 2).unwrap();
-        assert_eq!(rgba.get_pixel(0, 0).0, [10, 20, 30, 255]);
-        assert_eq!(rgba.get_pixel(1, 0).0, [40, 50, 60, 255]);
-        assert_eq!(rgba.get_pixel(0, 1).0, [0, 0, 0, 0]);
-        assert_eq!(rgba.get_pixel(1, 1).0, [0, 0, 0, 0]);
+        let rgba = pack_rgb_into_padded_rgba_bytes(&rgb, 2, 1, 2, 2).unwrap();
+        assert_eq!(&rgba[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&rgba[4..8], &[40, 50, 60, 255]);
+        assert_eq!(&rgba[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn kitty_direct_rgb_base64_encodes_f24_chunks_and_renders_placeholders() {
+        let rgb = vec![12u8; 4 * 2 * 3];
+        let seq = build_kitty_rgb_base64_seq(&rgb, 4, 2, Size::new(3, 2), false);
+        assert!(seq.starts_with(&format!(
+            "\x1b_Gq=2,i={VIDEO_KITTY_ID},a=T,U=1,f=24,t=d,s=4,v=2,c=3,r=2,m=0;"
+        )));
+        assert!(seq.ends_with("\x1b\\"));
+
+        let area = Rect::new(2, 1, 5, 4);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        KittyVideoWidget::new(Size::new(3, 2)).render(area, &mut buf);
+
+        let cell00 = &buf[(2, 1)];
+        assert_eq!(cell00.fg, Color::Rgb(0x7F, 0x00, 0x01));
+        assert!(cell00.symbol().starts_with(KITTY_PLACEHOLDER));
+        assert_eq!(cell00.symbol().chars().count(), 4);
+
+        let cell10 = &buf[(3, 1)];
+        assert_eq!(cell10.symbol(), "\u{10EEEE}");
+        assert_eq!(cell10.fg, Color::Rgb(0x7F, 0x00, 0x01));
+
+        // Outside the 3x2 video cell box remains untouched.
+        assert_eq!(buf[(5, 1)].symbol(), " ");
+        assert_eq!(buf[(2, 3)].symbol(), " ");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kitty_shm_video_frame_cleans_up_if_dropped_untransmitted_and_disarms_when_taken() {
+        if !std::path::Path::new("/dev/shm").is_dir() {
+            return;
+        }
+        let rgba = vec![255u8; 2 * 2 * 4];
+
+        // Dropped before transmit -> SHM object is automatically unlinked.
+        let frame1 = encode_kitty_shm_video_frame(&rgba, 2, 2, Size::new(2, 1), false).unwrap();
+        let path1 = frame1.shm_cleanup_path.clone().unwrap();
+        assert!(path1.exists());
+        assert_eq!(std::fs::read(&path1).unwrap(), rgba);
+        drop(frame1);
+        assert!(!path1.exists());
+
+        // Transmitted -> cleanup is disarmed so the terminal owns & unlinks it.
+        let mut frame2 = encode_kitty_shm_video_frame(&rgba, 2, 2, Size::new(2, 1), false).unwrap();
+        let path2 = frame2.shm_cleanup_path.clone().unwrap();
+        let seq = frame2.take_transmit_seq().unwrap();
+        assert!(seq.contains("f=32,t=s,s=2,v=2,c=2,r=1,m=0;"));
+        drop(frame2);
+        assert!(path2.exists());
+        let _ = std::fs::remove_file(&path2);
     }
 }
