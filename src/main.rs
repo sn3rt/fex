@@ -11,6 +11,7 @@ mod ops;
 mod preview;
 mod prompt;
 mod remote;
+mod rsync;
 mod search;
 mod ui;
 mod watcher;
@@ -62,6 +63,9 @@ use crate::preview::spawn_preview_worker;
 use crate::preview::video_player::{VideoCommand, kitty_delete_video_seq, spawn_video_player};
 use crate::prompt::PromptState;
 use crate::remote::{ConnectOutcome, SshSession, SshTarget, discover_ssh_config_hosts};
+use crate::rsync::{
+    RsyncExcludeItem, RsyncModalState, RsyncOptions, RsyncScanResult, build_children_items,
+};
 use crate::search::{FuzzyBatch, FuzzyCandidate, spawn_fuzzy_walk};
 use crate::watcher::{ConfigWatcher, DirWatcher};
 
@@ -394,6 +398,16 @@ enum PendingTransfer {
         dest_dir: PathBuf,
         dst_remote: Option<Arc<SshSession>>,
     },
+    DeleteRemote {
+        session: Arc<SshSession>,
+        targets: Vec<PathBuf>,
+    },
+    Rsync {
+        clip: Clipboard,
+        dest_dir: PathBuf,
+        dst_remote: Option<Arc<SshSession>>,
+        opts: RsyncOptions,
+    },
 }
 
 impl PendingTransfer {
@@ -401,6 +415,9 @@ impl PendingTransfer {
         let mut sessions: Vec<Arc<SshSession>> = Vec::new();
         match self {
             Self::Paste {
+                clip, dst_remote, ..
+            }
+            | Self::Rsync {
                 clip, dst_remote, ..
             } => {
                 if let ClipboardOrigin::Remote(ref src) = clip.origin {
@@ -417,8 +434,45 @@ impl PendingTransfer {
                     sessions.push(Arc::clone(dst));
                 }
             }
+            Self::DeleteRemote { session, .. } => {
+                sessions.push(Arc::clone(session));
+            }
         }
         sessions
+    }
+
+    fn initial_kind(&self) -> TransferKind {
+        match self {
+            Self::DeleteRemote { .. } => TransferKind::Delete,
+            Self::Rsync { .. } => TransferKind::Rsync,
+            Self::Drop { kind, dst_remote, .. } => match (kind, dst_remote.is_some()) {
+                (DropTransferKind::Symlink, _) => TransferKind::Symlink,
+                (_, true) => TransferKind::Upload,
+                (DropTransferKind::Move, false) => TransferKind::Move,
+                (DropTransferKind::Copy, false) => TransferKind::Copy,
+            },
+            Self::Paste {
+                clip, dst_remote, ..
+            } => match (&clip.origin, dst_remote) {
+                (ClipboardOrigin::Local, None) => {
+                    if clip.is_cut {
+                        TransferKind::Move
+                    } else {
+                        TransferKind::Copy
+                    }
+                }
+                (ClipboardOrigin::Local, Some(_)) => TransferKind::Upload,
+                (ClipboardOrigin::Remote(_), None) => TransferKind::Download,
+                (ClipboardOrigin::Remote(s), Some(d)) if s.id == d.id => {
+                    if clip.is_cut {
+                        TransferKind::RemoteMove
+                    } else {
+                        TransferKind::RemoteCopy
+                    }
+                }
+                (ClipboardOrigin::Remote(_), Some(_)) => TransferKind::CrossHost,
+            },
+        }
     }
 }
 
@@ -439,6 +493,7 @@ struct Channels {
     op_tx: mpsc::UnboundedSender<TaskResult>,
     progress_tx: mpsc::UnboundedSender<TransferProgress>,
     transfer_auth_tx: mpsc::UnboundedSender<TransferAuthEvent>,
+    rsync_scan_tx: mpsc::UnboundedSender<RsyncScanResult>,
     fuzzy_tx: mpsc::UnboundedSender<FuzzyBatch>,
     remote_dir_tx: mpsc::UnboundedSender<RemoteDirResult>,
     ssh_connect_tx: mpsc::UnboundedSender<SshConnectResult>,
@@ -508,6 +563,7 @@ async fn run_app(
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferProgress>();
     let (transfer_auth_tx, mut transfer_auth_rx) = mpsc::unbounded_channel::<TransferAuthEvent>();
+    let (rsync_scan_tx, mut rsync_scan_rx) = mpsc::unbounded_channel::<RsyncScanResult>();
     let (fuzzy_tx, mut fuzzy_rx) = mpsc::unbounded_channel::<FuzzyBatch>();
     let (remote_dir_tx, mut remote_dir_rx) = mpsc::unbounded_channel::<RemoteDirResult>();
     let (ssh_connect_tx, mut ssh_connect_rx) = mpsc::unbounded_channel::<SshConnectResult>();
@@ -531,6 +587,7 @@ async fn run_app(
         op_tx,
         progress_tx,
         transfer_auth_tx,
+        rsync_scan_tx,
         fuzzy_tx,
         remote_dir_tx,
         ssh_connect_tx,
@@ -902,6 +959,11 @@ async fn run_app(
             Some(fuzzy_batch) = fuzzy_rx.recv() => {
                 app.apply_fuzzy_batch(fuzzy_batch);
             }
+            Some(rsync_scan) = rsync_scan_rx.recv() => {
+                if let InputMode::Rsync(ref mut state) = app.mode {
+                    state.apply_scan_result(rsync_scan);
+                }
+            }
             Some(remote_dir) = remote_dir_rx.recv() => {
                 if app.apply_remote_dir_result(remote_dir) {
                     if let Some(req) = app.make_preview_request() {
@@ -935,6 +997,7 @@ async fn run_app(
                 }
             }
             Some(file_ready) = remote_file_rx.recv() => {
+                app.finish_remote_fetch();
                 match file_ready {
                     RemoteFileReady::OpenLocal {
                         session,
@@ -1314,6 +1377,12 @@ fn edit_active_prompt(app: &mut App, edit: impl FnOnce(&mut PromptState)) -> boo
             state.recompute();
             false
         }
+        InputMode::Rsync(state) => {
+            if let Some(ref mut p) = state.add_prompt {
+                edit(p);
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -1537,11 +1606,18 @@ fn handle_action(
                         app.main_pane = MainPaneKind::Preview;
                         needs_preview = true;
                     } else {
+                        app.remote_fetch_in_progress = true;
                         app.set_info(format!("Downloading {}...", entry.name));
                         let tx = channels.remote_file_tx.clone();
+                        let prog_tx = channels.progress_tx.clone();
                         tokio::spawn(async move {
                             let res = match sess
-                                .fetch_to_cache(&entry.path, entry.size, entry.modified)
+                                .fetch_to_cache_with_progress(
+                                    &entry.path,
+                                    entry.size,
+                                    entry.modified,
+                                    Some(prog_tx),
+                                )
                                 .await
                             {
                                 Ok(local_path) => RemoteFileReady::OpenLocal {
@@ -1817,6 +1893,18 @@ fn handle_action(
                 app.set_info(format!("Yanked {count} dropped item(s) — press p to paste"));
             }
         }
+        Action::ConfirmDropRsync => {
+            if let InputMode::ConfirmDrop(sources) =
+                std::mem::replace(&mut app.mode, InputMode::Normal)
+                && !sources.is_empty()
+            {
+                if app.op_in_progress {
+                    app.set_error("Another file operation is already running");
+                } else {
+                    open_rsync_modal(app, Clipboard::copy_local(sources), channels);
+                }
+            }
+        }
         Action::Subshell => {
             if let Some(sess) = app.remote.clone() {
                 suspend_action = Some(SuspendAction::RemoteSubshell {
@@ -1897,6 +1985,103 @@ fn handle_action(
                 app.set_info("Clipboard is empty");
             }
         }
+        Action::StartRsync => {
+            if app.op_in_progress {
+                app.set_error("Another file operation is already running");
+            } else if let Some(clip) = app.clipboard.clone() {
+                open_rsync_modal(app, clip, channels);
+            } else {
+                app.set_info("Clipboard is empty — yank (y/x) files first, then press Ctrl-p for rsync");
+            }
+        }
+        Action::RsyncMove(delta) => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.move_selection(delta);
+            }
+        }
+        Action::RsyncToggleExclude => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.toggle_selected_exclude();
+            }
+        }
+        Action::RsyncExpandDir => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                match state.clip.origin.clone() {
+                    ClipboardOrigin::Local => state.expand_selected_local(),
+                    ClipboardOrigin::Remote(sess) => {
+                        if let Some((parent_rule, path, depth)) = state.selected_expandable_dir() {
+                            let generation = state.generation;
+                            let tx = channels.rsync_scan_tx.clone();
+                            tokio::spawn(async move {
+                                let res = sess
+                                    .list_entries(&path, true, crate::fs_entry::SortMode::Name)
+                                    .await
+                                    .map(|entries| {
+                                        let raw = entries
+                                            .into_iter()
+                                            .map(|e| (e.name, e.path, e.is_dir && !e.is_symlink))
+                                            .collect();
+                                        build_children_items(&parent_rule, depth + 1, raw)
+                                    })
+                                    .map_err(|e| format!("{e}"));
+                                let _ = tx.send(RsyncScanResult {
+                                    generation,
+                                    parent_rule: Some(parent_rule),
+                                    items: res,
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Action::RsyncCollapseDir => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.collapse_selected();
+            }
+        }
+        Action::RsyncStartAddPattern => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.add_prompt = Some(PromptState::empty());
+            }
+        }
+        Action::RsyncRemovePattern => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.remove_selected_custom();
+            }
+        }
+        Action::RsyncToggleCompress => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.compress = !state.compress;
+            }
+        }
+        Action::RsyncToggleDelete => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.delete_extraneous = !state.delete_extraneous;
+            }
+        }
+        Action::RsyncToggleDryRun => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.dry_run = !state.dry_run;
+            }
+        }
+        Action::RsyncToggleGitignore => {
+            if let InputMode::Rsync(ref mut state) = app.mode {
+                state.respect_gitignore = !state.respect_gitignore;
+            }
+        }
+        Action::RsyncSubmit => {
+            if let InputMode::Rsync(state) = std::mem::replace(&mut app.mode, InputMode::Normal) {
+                let opts = state.to_options();
+                let pending = PendingTransfer::Rsync {
+                    clip: state.clip,
+                    dest_dir: state.dest_dir,
+                    dst_remote: state.dst_remote,
+                    opts,
+                };
+                start_or_preflight_transfer(app, pending, channels);
+            }
+        }
         Action::StartDelete => {
             let targets = app.active_targets();
             if !targets.is_empty() {
@@ -1910,49 +2095,56 @@ fn handle_action(
             if let InputMode::ConfirmDelete { targets, .. } =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                let tx = channels.op_tx.clone();
-                app.op_in_progress = true;
-                tokio::task::spawn_blocking(move || {
-                    let result = match ops::trash_entries(&targets) {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Moved {n} item(s) to Trash"),
-                            select_path: None,
-                            clear_clipboard: false,
-                        },
-                        Err(e) => TaskResult::Err(format!("Trash failed: {e}")),
-                    };
-                    let _ = tx.send(result);
-                });
+                if app.op_in_progress {
+                    app.set_error("Another file operation is already running");
+                } else {
+                    let tx = channels.op_tx.clone();
+                    let prog_tx = channels.progress_tx.clone();
+                    app.op_in_progress = true;
+                    tokio::task::spawn_blocking(move || {
+                        let result = match ops::trash_entries_with_progress(&targets, Some(prog_tx))
+                        {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Moved {n} item(s) to Trash"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Trash failed: {e}")),
+                        };
+                        let _ = tx.send(result);
+                    });
+                }
             }
         }
         Action::ConfirmPermanentDelete => {
             if let InputMode::ConfirmDelete { targets, .. } =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                let tx = channels.op_tx.clone();
-                app.op_in_progress = true;
-                if let Some(sess) = app.remote.clone() {
-                    tokio::spawn(async move {
-                        let result = match sess.delete_entries(&targets).await {
-                            Ok(n) => TaskResult::Ok {
-                                message: format!("Deleted {n} remote item(s)"),
-                                select_path: None,
-                                clear_clipboard: false,
-                            },
-                            Err(e) => TaskResult::Err(format!("Remote delete failed: {e}")),
-                        };
-                        let _ = tx.send(result);
-                    });
+                if app.op_in_progress {
+                    app.set_error("Another file operation is already running");
+                } else if let Some(sess) = app.remote.clone() {
+                    start_or_preflight_transfer(
+                        app,
+                        PendingTransfer::DeleteRemote {
+                            session: sess,
+                            targets,
+                        },
+                        channels,
+                    );
                 } else {
+                    let tx = channels.op_tx.clone();
+                    let prog_tx = channels.progress_tx.clone();
+                    app.op_in_progress = true;
                     tokio::task::spawn_blocking(move || {
-                        let result = match ops::delete_entries(&targets) {
-                            Ok(n) => TaskResult::Ok {
-                                message: format!("Permanently deleted {n} item(s)"),
-                                select_path: None,
-                                clear_clipboard: false,
-                            },
-                            Err(e) => TaskResult::Err(format!("Delete failed: {e}")),
-                        };
+                        let result =
+                            match ops::delete_entries_with_progress(&targets, Some(prog_tx)) {
+                                Ok(n) => TaskResult::Ok {
+                                    message: format!("Permanently deleted {n} item(s)"),
+                                    select_path: None,
+                                    clear_clipboard: false,
+                                },
+                                Err(e) => TaskResult::Err(format!("Delete failed: {e}")),
+                            };
                         let _ = tx.send(result);
                     });
                 }
@@ -2108,6 +2300,18 @@ fn handle_action(
                     let cwd = app.cwd.clone();
                     let tx = channels.op_tx.clone();
                     app.op_in_progress = true;
+                    let tr_kind = match kind {
+                        PromptKind::Rename(_) => TransferKind::Rename,
+                        PromptKind::NewFile | PromptKind::NewDir => TransferKind::Create,
+                    };
+                    let mut tr = TransferProgress::new(
+                        tr_kind,
+                        format!("SSH {}", sess.display_label()),
+                        true,
+                    );
+                    tr.files_total = 1;
+                    tr.current_item = input.clone();
+                    app.transfer = Some(tr);
                     tokio::spawn(async move {
                         let res = match kind {
                             PromptKind::Rename(target) => sess
@@ -2161,6 +2365,12 @@ fn handle_action(
                 app.set_filter_query(Some(prompt.as_str().to_string()));
                 needs_preview = true;
             }
+            InputMode::Rsync(mut state) => {
+                if let Some(prompt) = state.add_prompt.take() {
+                    state.add_custom_pattern(prompt.as_str());
+                }
+                app.mode = InputMode::Rsync(state);
+            }
             _ => {}
         },
         Action::CancelModal => match app.mode {
@@ -2172,6 +2382,9 @@ fn handle_action(
             }
             InputMode::FuzzyFind(_) => {
                 app.close_fuzzy();
+            }
+            InputMode::Rsync(ref mut state) if state.add_prompt.is_some() => {
+                state.add_prompt = None;
             }
             _ => {
                 app.mode = InputMode::Normal;
@@ -2593,7 +2806,8 @@ fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {
         InputMode::Prompt { .. }
         | InputMode::Filter(_)
         | InputMode::FuzzyFind(_)
-        | InputMode::SshConnect(_) => {
+        | InputMode::SshConnect(_)
+        | InputMode::Rsync(_) => {
             let sanitized = text.replace(['\r', '\n'], " ");
             let needs_preview = edit_active_prompt(app, |p| {
                 for ch in sanitized.chars() {
@@ -3122,6 +3336,8 @@ fn spawn_remote_fetch_for_local_tool(
 ) {
     let max_bytes = app.config.ssh.max_preview_bytes;
     let tx = channels.remote_file_tx.clone();
+    let prog_tx = channels.progress_tx.clone();
+    app.remote_fetch_in_progress = true;
     app.set_info(format!("Fetching {} remote item(s)...", targets.len()));
     tokio::spawn(async move {
         let mut local_paths = Vec::new();
@@ -3142,7 +3358,12 @@ fn spawn_remote_fetch_for_local_tool(
                 }
                 Ok(entry) => {
                     match sess
-                        .fetch_to_cache(&remote_path, entry.size, entry.modified)
+                        .fetch_to_cache_with_progress(
+                            &remote_path,
+                            entry.size,
+                            entry.modified,
+                            Some(prog_tx.clone()),
+                        )
                         .await
                     {
                         Ok(local) => local_paths.push(local),
@@ -3167,6 +3388,61 @@ fn spawn_remote_fetch_for_local_tool(
     });
 }
 
+fn open_rsync_modal(app: &mut App, clip: Clipboard, channels: &Channels) {
+    app.rsync_generation = app.rsync_generation.wrapping_add(1);
+    let generation = app.rsync_generation;
+    let modal = RsyncModalState::new(generation, clip.clone(), app.cwd.clone(), app.remote.clone());
+    app.mode = InputMode::Rsync(Box::new(modal));
+
+    if let ClipboardOrigin::Remote(sess) = clip.origin {
+        let sources = clip.paths;
+        let tx = channels.rsync_scan_tx.clone();
+        tokio::spawn(async move {
+            let res: std::result::Result<Vec<RsyncExcludeItem>, String> = async {
+                if sources.len() == 1 {
+                    let entry = sess
+                        .stat_entry(&sources[0])
+                        .await
+                        .map_err(|e| format!("{e}"))?;
+                    if entry.is_dir && !entry.is_symlink {
+                        let root_rule = format!("/{}/", entry.name);
+                        let children = sess
+                            .list_entries(&sources[0], true, crate::fs_entry::SortMode::Name)
+                            .await
+                            .map_err(|e| format!("{e}"))?;
+                        let raw = children
+                            .into_iter()
+                            .map(|e| (e.name, e.path, e.is_dir && !e.is_symlink))
+                            .collect();
+                        return Ok(build_children_items(&root_rule, 0, raw));
+                    }
+                }
+                let mut raw = Vec::with_capacity(sources.len());
+                for src in sources {
+                    let is_dir = sess
+                        .stat_entry(&src)
+                        .await
+                        .map(|e| e.is_dir && !e.is_symlink)
+                        .unwrap_or(false);
+                    let name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| src.display().to_string());
+                    raw.push((name, src, is_dir));
+                }
+                Ok(build_children_items("", 0, raw))
+            }
+            .await;
+
+            let _ = tx.send(RsyncScanResult {
+                generation,
+                parent_rule: None,
+                items: res,
+            });
+        });
+    }
+}
+
 fn spawn_paste_operation(app: &mut App, clip: Clipboard, channels: &Channels) {
     let pending = PendingTransfer::Paste {
         clip,
@@ -3187,7 +3463,7 @@ fn start_or_preflight_transfer(app: &mut App, pending: PendingTransfer, channels
     app.op_in_progress = true;
     let host_label = sessions[0].display_label();
     let mut initial = TransferProgress::new(
-        TransferKind::Copy,
+        pending.initial_kind(),
         format!("SSH {host_label}"),
         true,
     );
@@ -3234,6 +3510,229 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
     app.op_in_progress = true;
 
     match pending {
+        PendingTransfer::Rsync {
+            clip,
+            dest_dir,
+            dst_remote,
+            opts,
+        } => {
+            let is_cut = clip.is_cut;
+            let dry_run = opts.dry_run;
+            let has_excludes = !opts.excludes.is_empty();
+            let sources = clip.paths;
+
+            let format_summary = |outcome: rsync::RsyncOutcome, route: &str| {
+                let excl_part = if outcome.excluded_count > 0 {
+                    format!(" ({} excluded)", outcome.excluded_count)
+                } else {
+                    String::new()
+                };
+                if outcome.dry_run {
+                    format!(
+                        "Rsync dry-run {route}: {} file(s) would sync{excl_part}",
+                        outcome.files_seen
+                    )
+                } else {
+                    format!(
+                        "Rsynced {} file(s) ({}) {route}{excl_part}",
+                        outcome.files_seen,
+                        crate::fs_entry::format_size(outcome.bytes_transferred)
+                    )
+                }
+            };
+
+            match (clip.origin, dst_remote) {
+                (ClipboardOrigin::Local, None) => {
+                    tokio::spawn(async move {
+                        let res = match rsync::run_rsync_local(
+                            &sources,
+                            &dest_dir,
+                            &opts,
+                            Some(prog_tx),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if is_cut && !dry_run && !has_excludes {
+                                    let _ = ops::delete_entries(&sources);
+                                }
+                                TaskResult::Ok {
+                                    message: format_summary(outcome, "locally"),
+                                    select_path: None,
+                                    clear_clipboard: is_cut && !dry_run,
+                                }
+                            }
+                            Err(e) => TaskResult::Err(format!("{e}")),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+                (ClipboardOrigin::Local, Some(dst_sess)) => {
+                    let label = dst_sess.display_label();
+                    tokio::spawn(async move {
+                        let res = match rsync::run_rsync_upload(
+                            &sources,
+                            &dst_sess,
+                            &dest_dir,
+                            &opts,
+                            Some(prog_tx),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if is_cut && !dry_run && !has_excludes {
+                                    let _ = ops::delete_entries(&sources);
+                                }
+                                TaskResult::Ok {
+                                    message: format_summary(outcome, &format!("to {label}")),
+                                    select_path: None,
+                                    clear_clipboard: is_cut && !dry_run,
+                                }
+                            }
+                            Err(e) => TaskResult::Err(format!("{e}")),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+                (ClipboardOrigin::Remote(src_sess), None) => {
+                    let label = src_sess.display_label();
+                    tokio::spawn(async move {
+                        let res = match rsync::run_rsync_download(
+                            &src_sess,
+                            &sources,
+                            &dest_dir,
+                            &opts,
+                            Some(prog_tx),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if is_cut && !dry_run && !has_excludes {
+                                    let _ = src_sess.delete_entries(&sources).await;
+                                }
+                                TaskResult::Ok {
+                                    message: format_summary(outcome, &format!("from {label}")),
+                                    select_path: None,
+                                    clear_clipboard: is_cut && !dry_run,
+                                }
+                            }
+                            Err(e) => TaskResult::Err(format!("{e}")),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+                (ClipboardOrigin::Remote(src_sess), Some(dst_sess))
+                    if src_sess.id == dst_sess.id =>
+                {
+                    let label = dst_sess.display_label();
+                    tokio::spawn(async move {
+                        let res = match rsync::run_rsync_same_host_remote(
+                            &dst_sess,
+                            &sources,
+                            &dest_dir,
+                            &opts,
+                            Some(prog_tx),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if is_cut && !dry_run && !has_excludes {
+                                    let _ = dst_sess.delete_entries(&sources).await;
+                                }
+                                TaskResult::Ok {
+                                    message: format_summary(outcome, &format!("on {label}")),
+                                    select_path: None,
+                                    clear_clipboard: is_cut && !dry_run,
+                                }
+                            }
+                            Err(e) => TaskResult::Err(format!("{e}")),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+                (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) => {
+                    let src_label = src_sess.display_label();
+                    let dst_label = dst_sess.display_label();
+                    tokio::spawn(async move {
+                        let Ok(stage) = tempfile::TempDir::new() else {
+                            let _ = tx
+                                .send(TaskResult::Err("Failed to create temp staging dir".into()));
+                            return;
+                        };
+                        let mut dl_opts = opts.clone();
+                        dl_opts.delete_extraneous = false;
+                        dl_opts.dry_run = false;
+                        dl_opts.remove_source_files = false;
+                        if let Err(e) = rsync::run_rsync_download(
+                            &src_sess,
+                            &sources,
+                            stage.path(),
+                            &dl_opts,
+                            Some(prog_tx.clone()),
+                        )
+                        .await
+                        {
+                            let _ = tx.send(TaskResult::Err(format!(
+                                "Cross-host rsync download failed: {e}"
+                            )));
+                            return;
+                        }
+                        let staged_sources: Vec<PathBuf> = sources
+                            .iter()
+                            .filter_map(|s| s.file_name().map(|n| stage.path().join(n)))
+                            .collect();
+                        let mut ul_opts = opts.clone();
+                        ul_opts.excludes.clear();
+                        ul_opts.remove_source_files = false;
+                        let res = match rsync::run_rsync_upload(
+                            &staged_sources,
+                            &dst_sess,
+                            &dest_dir,
+                            &ul_opts,
+                            Some(prog_tx),
+                        )
+                        .await
+                        {
+                            Ok(mut outcome) => {
+                                outcome.excluded_count = opts.excludes.len();
+                                if is_cut && !dry_run && !has_excludes {
+                                    let _ = src_sess.delete_entries(&sources).await;
+                                }
+                                TaskResult::Ok {
+                                    message: format_summary(
+                                        outcome,
+                                        &format!("{src_label} → {dst_label}"),
+                                    ),
+                                    select_path: None,
+                                    clear_clipboard: is_cut && !dry_run,
+                                }
+                            }
+                            Err(e) => {
+                                TaskResult::Err(format!("Cross-host rsync upload failed: {e}"))
+                            }
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+        }
+        PendingTransfer::DeleteRemote { session, targets } => {
+            let label = session.display_label();
+            tokio::spawn(async move {
+                let result = match session
+                    .delete_entries_with_progress(&targets, Some(prog_tx))
+                    .await
+                {
+                    Ok(n) => TaskResult::Ok {
+                        message: format!("Deleted {n} remote item(s) on {label}"),
+                        select_path: None,
+                        clear_clipboard: false,
+                    },
+                    Err(e) => TaskResult::Err(format!("Remote delete failed: {e}")),
+                };
+                let _ = tx.send(result);
+            });
+        }
         PendingTransfer::Drop {
             sources,
             kind,
@@ -3315,14 +3814,17 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                             Err(e) => TaskResult::Err(format!("Drop copy failed: {e}")),
                         }
                     }
-                    DropTransferKind::Symlink => match ops::symlink_entries(&sources, &dest_dir) {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Linked {n} dropped item(s)"),
-                            select_path: None,
-                            clear_clipboard: false,
-                        },
-                        Err(e) => TaskResult::Err(format!("Drop symlink failed: {e}")),
-                    },
+                    DropTransferKind::Symlink => {
+                        match ops::symlink_entries_with_progress(&sources, &dest_dir, Some(prog_tx))
+                        {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Linked {n} dropped item(s)"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Drop symlink failed: {e}")),
+                        }
+                    }
                 };
                 let _ = tx.send(result);
             });

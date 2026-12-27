@@ -2345,6 +2345,7 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "yank" | "copy" => Some(Action::YankCopy),
         "cut" => Some(Action::YankCut),
         "paste" => Some(Action::Paste),
+        "rsync" | "paste_rsync" => Some(Action::StartRsync),
         "delete" => Some(Action::StartDelete),
         "rename" => Some(Action::StartRename),
         "new_file" => Some(Action::StartNewFile),

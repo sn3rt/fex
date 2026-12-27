@@ -19,6 +19,7 @@ use crate::preview::video_player::{VideoCommand, VideoFrame, VideoFrameContent, 
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
 use crate::prompt::PromptState;
 use crate::remote::SshSession;
+use crate::rsync::RsyncModalState;
 use crate::search::{FuzzyBatch, FuzzyCandidate, FuzzyMatch, filter_entries, score_candidates};
 
 const MAX_FUZZY_RESULTS: usize = 200;
@@ -173,6 +174,7 @@ pub enum InputMode {
     Filter(PromptState),
     FuzzyFind(Box<FuzzyState>),
     SshConnect(Box<SshPickerState>),
+    Rsync(Box<RsyncModalState>),
     Hover {
         title: String,
         content: String,
@@ -246,6 +248,7 @@ pub struct App {
     pub dir_size_cache: HashMap<PathBuf, (Option<SystemTime>, DirSizeValue)>,
     pub dir_size_generation: u64,
     pub fuzzy_generation: u64,
+    pub rsync_generation: u64,
     pub marked: HashSet<PathBuf>,
     pub clipboard: Option<Clipboard>,
     pub show_hidden: bool,
@@ -260,6 +263,7 @@ pub struct App {
     pub status: Option<StatusMessage>,
     pub should_quit: bool,
     pub op_in_progress: bool,
+    pub remote_fetch_in_progress: bool,
     pub transfer: Option<TransferProgress>,
     /// Dual-mode workspace state (Explorer vs Project / Edit Mode).
     pub workspace: WorkspaceMode,
@@ -311,6 +315,7 @@ impl App {
             dir_size_cache: HashMap::new(),
             dir_size_generation: 0,
             fuzzy_generation: 0,
+            rsync_generation: 0,
             marked: HashSet::new(),
             clipboard: None,
             show_hidden,
@@ -325,6 +330,7 @@ impl App {
             status: None,
             should_quit: false,
             op_in_progress: false,
+            remote_fetch_in_progress: false,
             transfer: None,
             workspace: WorkspaceMode::Explorer,
             project_focus: ProjectFocus::Sidebar,
@@ -1112,14 +1118,23 @@ impl App {
     }
 
     pub fn apply_transfer_progress(&mut self, progress: TransferProgress) {
-        if self.op_in_progress {
+        if self.op_in_progress || self.remote_fetch_in_progress {
             self.transfer = Some(progress);
+        }
+    }
+
+    pub fn finish_remote_fetch(&mut self) {
+        self.remote_fetch_in_progress = false;
+        if !self.op_in_progress {
+            self.transfer = None;
         }
     }
 
     pub fn apply_task_result(&mut self, res: TaskResult) -> bool {
         self.op_in_progress = false;
-        self.transfer = None;
+        if !self.remote_fetch_in_progress {
+            self.transfer = None;
+        }
         match res {
             TaskResult::Ok {
                 message,

@@ -24,11 +24,12 @@ use crate::lsp::{DiagSeverity, EditorDiagnostic};
 use crate::fs_entry::{
     FileEntry, FileKind, abbreviate_home, format_permissions, format_size, format_time,
 };
-use crate::ops::TransferProgress;
+use crate::ops::{TransferKind, TransferProgress};
 use crate::preview::PreviewContent;
 use crate::preview::media::format_duration;
 use crate::preview::video_player::{KittyVideoWidget, VideoFrameContent, pack_size};
 use crate::prompt::PromptState;
+use crate::rsync::RsyncModalState;
 
 pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -> Option<String> {
     if let Some(bg) = app.config.theme.bg {
@@ -197,6 +198,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
         }
         InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state, &theme, modal_border),
         InputMode::SshConnect(state) => render_ssh_modal(frame, state, &theme, modal_border),
+        InputMode::Rsync(state) => render_rsync_modal(frame, state, &theme, modal_border),
         InputMode::Hover { title, content } => {
             render_hover_modal(frame, title, content, &theme, modal_border)
         }
@@ -1351,11 +1353,10 @@ fn render_bar_widget<'a>(widget: BarWidget, app: &App) -> Vec<Span<'a>> {
         )],
         BarWidget::Status => {
             if let Some(ref tr) = app.transfer {
+                let color = transfer_accent_color(tr, theme);
                 vec![Span::styled(
                     tr.compact_status(),
-                    Style::default()
-                        .fg(theme.warning)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
                 )]
             } else if app.op_in_progress {
                 vec![Span::styled(
@@ -2311,11 +2312,10 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let left_span = if let Some(ref tr) = app.transfer {
+        let color = transfer_accent_color(tr, &app.config.theme);
         Span::styled(
             format!(" {}", tr.compact_status()),
-            Style::default()
-                .fg(app.config.theme.warning)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         )
     } else if app.op_in_progress {
         Span::styled(
@@ -2402,11 +2402,10 @@ fn render_project_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     )];
 
     if let Some(ref tr) = app.transfer {
+        let color = transfer_accent_color(tr, theme);
         left_spans.push(Span::styled(
             format!(" {}", tr.compact_status()),
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     } else if app.op_in_progress {
         left_spans.push(Span::styled(
@@ -2485,6 +2484,24 @@ fn render_project_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(bar, area);
 }
 
+fn transfer_accent_color(tr: &TransferProgress, theme: &ThemeConfig) -> Color {
+    match tr.kind {
+        TransferKind::Delete => theme.error,
+        TransferKind::Trash => theme.warning,
+        _ if tr.is_ssh => theme.warning,
+        _ => theme.accent,
+    }
+}
+
+fn transfer_bar_color(tr: &TransferProgress, theme: &ThemeConfig) -> Color {
+    match tr.kind {
+        TransferKind::Delete => theme.error,
+        TransferKind::Trash => theme.warning,
+        _ if tr.is_ssh => theme.warning,
+        _ => theme.success,
+    }
+}
+
 fn render_transfer_toast(
     frame: &mut Frame,
     panes_area: Rect,
@@ -2503,11 +2520,7 @@ fn render_transfer_toast(
 
     frame.render_widget(Clear, area);
 
-    let border_color = if tr.is_ssh {
-        theme.warning
-    } else {
-        theme.accent
-    };
+    let border_color = transfer_accent_color(tr, theme);
     let block = Block::default()
         .title(Span::styled(
             truncate_right(&tr.title(), width.saturating_sub(2) as usize),
@@ -2540,7 +2553,7 @@ fn render_transfer_toast(
         };
         Line::from(Span::styled(
             truncate_right(&scan_info, inner_w),
-            Style::default().fg(theme.warning),
+            Style::default().fg(border_color),
         ))
     } else {
         let pct = tr.percent().unwrap_or(0);
@@ -2548,11 +2561,7 @@ fn render_transfer_toast(
         let bar_w = inner_w.saturating_sub(1 + pct_label.width());
         let filled = ((bar_w as u64 * u64::from(pct)) / 100) as usize;
         let empty = bar_w.saturating_sub(filled);
-        let bar_color = if tr.is_ssh {
-            theme.warning
-        } else {
-            theme.success
-        };
+        let bar_color = transfer_bar_color(tr, theme);
         Line::from(vec![
             Span::raw(" "),
             Span::styled("█".repeat(filled), Style::default().fg(bar_color)),
@@ -2572,8 +2581,14 @@ fn render_transfer_toast(
             format_size(tr.bytes_done.min(tr.bytes_total)),
             format_size(tr.bytes_total)
         );
-        if let Some(bps) = tr.bytes_per_sec() {
-            s.push_str(&format!("  ({}/s)", format_size(bps)));
+        if let Some(speed) = tr.speed_label() {
+            s.push_str(&format!("  ({speed})"));
+        }
+        s
+    } else if tr.bytes_done > 0 {
+        let mut s = format!(" {}", format_size(tr.bytes_done));
+        if let Some(speed) = tr.speed_label() {
+            s.push_str(&format!("  ({speed})"));
         }
         s
     } else if tr.files_total > 0 {
@@ -2585,7 +2600,7 @@ fn render_transfer_toast(
     } else {
         " Preparing...".to_string()
     };
-    let right_metrics = if tr.files_total > 1 && tr.bytes_total > 0 {
+    let right_metrics = if tr.files_total > 1 && (tr.bytes_total > 0 || tr.bytes_done > 0) {
         format!(
             "{}/{} files ",
             tr.files_done.min(tr.files_total),
@@ -2764,7 +2779,14 @@ fn render_confirm_drop(
                 .fg(theme.symlink)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("Symlink"),
+        Span::raw("Symlink   "),
+        Span::styled(
+            "[r] ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Rsync"),
     ]));
     lines.push(Line::from(vec![
         Span::styled(
@@ -3049,6 +3071,228 @@ fn render_ssh_modal(
     frame.render_widget(footer, chunks[2]);
 }
 
+fn render_rsync_modal(
+    frame: &mut Frame,
+    state: &RsyncModalState,
+    theme: &ThemeConfig,
+    border_type: BorderType,
+) {
+    let area = centered_rect(78, 76, frame.area());
+    frame.render_widget(Clear, area);
+
+    let excl_count = state.excluded_count();
+    let title = if excl_count > 0 {
+        format!(" Rsync — {excl_count} excluded ")
+    } else {
+        " Rsync — Exclude Files / Folders & Options ".to_string()
+    };
+    let border_color = if state.delete_extraneous {
+        theme.error
+    } else if state.is_ssh {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    let outer_block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
+
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+    if inner.height < 6 || inner.width < 20 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    // Row 0: Route
+    let route = truncate_right(&format!(" {}", state.route_label), chunks[0].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            route,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        chunks[0],
+    );
+
+    // Row 1: Toggleable rsync options
+    let pill = |key: &str, label: &str, active: bool, active_color: Color| -> Vec<Span<'static>> {
+        let state_str = if active { "ON" } else { "off" };
+        let style = if active {
+            Style::default()
+                .fg(active_color)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        vec![
+            Span::styled(format!("[{key}] "), Style::default().fg(theme.accent)),
+            Span::styled(format!("{label}:{state_str}   "), style),
+        ]
+    };
+    let mut opt_spans = vec![Span::raw(" ")];
+    opt_spans.extend(pill("c", "compress", state.compress, theme.success));
+    opt_spans.extend(pill(
+        "g",
+        ".gitignore",
+        state.respect_gitignore,
+        theme.success,
+    ));
+    opt_spans.extend(pill("x", "delete", state.delete_extraneous, theme.error));
+    opt_spans.extend(pill("n", "dry-run", state.dry_run, theme.warning));
+    frame.render_widget(Paragraph::new(Line::from(opt_spans)), chunks[1]);
+
+    // Row 2: Inline custom exclude prompt OR list header
+    if let Some(ref prompt) = state.add_prompt {
+        let (before, after) = prompt.split_at_cursor();
+        let prompt_line = Line::from(vec![
+            Span::styled(
+                " Exclude glob: ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+            Span::styled("▏", Style::default().fg(theme.accent)),
+            Span::styled(after.to_string(), Style::default().fg(theme.fg)),
+            Span::styled(
+                if prompt.as_str().is_empty() {
+                    "e.g. *.log, node_modules/, build/"
+                } else {
+                    ""
+                },
+                Style::default().fg(theme.muted),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(prompt_line), chunks[2]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Files & folders to exclude (Space: toggle, l/h: expand/collapse, a: add glob):",
+                Style::default().fg(theme.muted),
+            ))),
+            chunks[2],
+        );
+    }
+
+    // Row 3: Scrollable list of files/folders & custom exclude globs
+    let list_height = chunks[3].height as usize;
+    if state.loading {
+        frame.render_widget(
+            Paragraph::new(" Loading remote directory entries...")
+                .style(Style::default().fg(theme.muted)),
+            chunks[3],
+        );
+    } else if state.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" (no entries found — press [a] to add custom exclude patterns)")
+                .style(Style::default().fg(theme.muted)),
+            chunks[3],
+        );
+    } else {
+        let scroll_offset = state.selected.saturating_sub(list_height.saturating_sub(1));
+        let max_w = chunks[3].width.saturating_sub(2) as usize;
+        let items: Vec<ListItem> = state
+            .items
+            .iter()
+            .enumerate()
+            .skip(scroll_offset)
+            .take(list_height)
+            .map(|(idx, item)| {
+                let is_sel = idx == state.selected && state.add_prompt.is_none();
+                let marker = if is_sel { " ▸ " } else { "   " };
+                let indent = "  ".repeat(item.depth);
+                let checkbox = if item.excluded { "[x] " } else { "[ ] " };
+                let icon = if item.is_custom {
+                    "glob: "
+                } else if item.is_dir {
+                    if item.expanded { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let suffix = if item.is_dir && !item.is_custom {
+                    "/"
+                } else {
+                    ""
+                };
+                let raw_name = format!("{}{}", item.name, suffix);
+                let prefix_w =
+                    marker.width() + indent.width() + checkbox.width() + icon.width();
+                let fitted_name = truncate_right(&raw_name, max_w.saturating_sub(prefix_w));
+
+                let bg = if is_sel {
+                    Some(theme.selected_bg)
+                } else {
+                    None
+                };
+                let apply_bg = |mut st: Style| {
+                    if let Some(b) = bg {
+                        st = st.bg(b);
+                    }
+                    if is_sel {
+                        st = st.add_modifier(Modifier::BOLD);
+                    }
+                    st
+                };
+
+                let check_style = apply_bg(if item.excluded {
+                    Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.muted)
+                });
+                let name_color = if item.excluded {
+                    theme.error
+                } else if item.is_custom {
+                    theme.warning
+                } else if item.is_dir {
+                    theme.dir
+                } else {
+                    theme.fg
+                };
+                let name_style = apply_bg(Style::default().fg(name_color));
+                let marker_style = apply_bg(Style::default().fg(theme.accent));
+
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{marker}{indent}"), marker_style),
+                    Span::styled(checkbox, check_style),
+                    Span::styled(format!("{icon}{fitted_name}"), name_style),
+                ]))
+            })
+            .collect();
+        frame.render_widget(List::new(items), chunks[3]);
+    }
+
+    // Row 4: Footer hints
+    let footer_text = if state.add_prompt.is_some() {
+        " [Enter] Add exclude pattern   [Esc] Back to list"
+    } else {
+        " [Enter] Start rsync   [Space] Exclude   [l/h] Expand   [a] Add glob   [d] Remove glob   [Esc] Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_right(footer_text, chunks[4].width as usize),
+            Style::default().fg(theme.muted),
+        )),
+        chunks[4],
+    );
+}
+
 fn render_hover_modal(
     frame: &mut Frame,
     title: &str,
@@ -3122,6 +3366,7 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: Border
         ("S", "Connect / disconnect SSH remote host"),
         ("Space / v", "Toggle mark / clear marks"),
         ("y / x / p", "Copy (yank) / cut / paste"),
+        ("Ctrl-p", "Paste via rsync (exclude files/folders + live progress)"),
         ("Y", "Copy selected or marked path(s) to clipboard"),
         ("Ctrl-y", "Copy file(s) to OS clipboard (text/uri-list)"),
         ("Ctrl-g", "Open themed Wayland drag-out popup (fex --drag)"),
@@ -3534,5 +3779,56 @@ mod tests {
             .collect();
         assert!(scan_str.contains("Copying (Local)"));
         assert!(scan_str.contains("Scanning"));
+
+        // Delete & Trash states render cleanly too.
+        let mut del_tr = crate::ops::TransferProgress::new(
+            crate::ops::TransferKind::Delete,
+            "SSH prod",
+            true,
+        );
+        del_tr.files_total = 10;
+        del_tr.files_done = 7;
+        del_tr.current_item = "old.log".to_string();
+        app.apply_transfer_progress(del_tr);
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let del_str: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(del_str.contains("Deleting (SSH prod)"));
+        assert!(del_str.contains("70%"));
+        assert!(del_str.contains("old.log"));
+
+        // Rsync modal + rsync live progress toast render cleanly.
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join("target")).unwrap();
+        fs::write(proj.join("README.md"), "hi").unwrap();
+        let clip = crate::ops::Clipboard::copy_local(vec![proj]);
+        let mut modal = RsyncModalState::new(1, clip, dir.path().to_path_buf(), None);
+        modal.toggle_selected_exclude();
+        modal.add_custom_pattern("*.log");
+        app.mode = InputMode::Rsync(Box::new(modal));
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let rsync_str: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rsync_str.contains("Rsync — 2 excluded"));
+        assert!(rsync_str.contains("*.log"));
+        assert!(rsync_str.contains("target/"));
     }
 }

@@ -21,6 +21,18 @@ pub enum Action {
     YankCopy,
     YankCut,
     Paste,
+    StartRsync,
+    RsyncMove(isize),
+    RsyncToggleExclude,
+    RsyncExpandDir,
+    RsyncCollapseDir,
+    RsyncStartAddPattern,
+    RsyncRemovePattern,
+    RsyncToggleCompress,
+    RsyncToggleDelete,
+    RsyncToggleDryRun,
+    RsyncToggleGitignore,
+    RsyncSubmit,
     CopyPath,
     CopyFile,
     DragOut,
@@ -38,6 +50,7 @@ pub enum Action {
     ConfirmDropJump,
     ConfirmDropOpen,
     ConfirmDropYank,
+    ConfirmDropRsync,
     StartRename,
     StartNewFile,
     StartNewDir,
@@ -178,9 +191,11 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
             KeyCode::Char('g' | 'G') => Action::ConfirmDropJump,
             KeyCode::Char('o' | 'O') => Action::ConfirmDropOpen,
             KeyCode::Char('y' | 'Y') => Action::ConfirmDropYank,
+            KeyCode::Char('r' | 'R') => Action::ConfirmDropRsync,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Action::CancelModal,
             _ => Action::None,
         },
+        InputMode::Rsync(state) => map_rsync_key(key, state.add_prompt.is_some()),
         InputMode::Prompt { .. } | InputMode::Filter(_) => map_prompt_key(key),
         InputMode::FuzzyFind(_) => map_fuzzy_key(key),
         InputMode::SshConnect(_) => map_ssh_key(key),
@@ -253,6 +268,39 @@ fn map_fuzzy_key(key: KeyEvent) -> Action {
     }
 }
 
+fn map_rsync_key(key: KeyEvent, editing_pattern: bool) -> Action {
+    if editing_pattern {
+        return map_prompt_key(key);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('d') => Action::RsyncMove(10),
+            KeyCode::Char('u') => Action::RsyncMove(-10),
+            KeyCode::Char('j' | 'n') => Action::RsyncMove(1),
+            KeyCode::Char('k' | 'p') => Action::RsyncMove(-1),
+            _ => Action::None,
+        };
+    }
+    match key.code {
+        KeyCode::Enter => Action::RsyncSubmit,
+        KeyCode::Esc | KeyCode::Char('q') => Action::CancelModal,
+        KeyCode::Char('j') | KeyCode::Down => Action::RsyncMove(1),
+        KeyCode::Char('k') | KeyCode::Up => Action::RsyncMove(-1),
+        KeyCode::PageDown => Action::RsyncMove(10),
+        KeyCode::PageUp => Action::RsyncMove(-10),
+        KeyCode::Char(' ') => Action::RsyncToggleExclude,
+        KeyCode::Char('l') | KeyCode::Right => Action::RsyncExpandDir,
+        KeyCode::Char('h') | KeyCode::Left => Action::RsyncCollapseDir,
+        KeyCode::Char('a' | '/') => Action::RsyncStartAddPattern,
+        KeyCode::Char('d') | KeyCode::Backspace | KeyCode::Delete => Action::RsyncRemovePattern,
+        KeyCode::Char('c') => Action::RsyncToggleCompress,
+        KeyCode::Char('x') => Action::RsyncToggleDelete,
+        KeyCode::Char('n') => Action::RsyncToggleDryRun,
+        KeyCode::Char('g') => Action::RsyncToggleGitignore,
+        _ => Action::None,
+    }
+}
+
 fn map_ssh_key(key: KeyEvent) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
@@ -298,6 +346,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
             KeyCode::Char('u') => Action::Move(-15),
             KeyCode::Char('r') => Action::Refresh,
             KeyCode::Char('f') => Action::StartFuzzyFind,
+            KeyCode::Char('p') => Action::StartRsync,
             KeyCode::Char('g') => Action::DragOut,
             KeyCode::Char('y') => Action::CopyFile,
             KeyCode::Char('e') => Action::ToggleProjectMode,

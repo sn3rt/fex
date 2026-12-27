@@ -497,22 +497,9 @@ impl SftpClient {
         Ok(total)
     }
 
-    pub async fn download_file_cancellable<F>(
-        &mut self,
-        remote_path: &str,
-        local_path: &Path,
-        is_cancelled: F,
-    ) -> Result<u64>
-    where
-        F: Fn() -> bool,
-    {
-        self.download_file_with_progress(remote_path, local_path, is_cancelled, |_| {})
-            .await
-    }
-
     #[cfg(test)]
     pub async fn download_file(&mut self, remote_path: &str, local_path: &Path) -> Result<u64> {
-        self.download_file_cancellable(remote_path, local_path, || false)
+        self.download_file_with_progress(remote_path, local_path, || false, |_| {})
             .await
     }
 
@@ -610,31 +597,134 @@ impl SftpClient {
         self.lstat(path).await.is_ok()
     }
 
-    /// Removes a remote file, symlink, or directory tree iteratively.
-    pub async fn remove_recursive(&mut self, root: &str) -> Result<()> {
-        let attrs = self.lstat(root).await?;
-        if !attrs.is_dir() || attrs.is_symlink() {
-            return self.remove_file(root).await;
+    /// Removes a batch of remote files, symlinks, or directory trees iteratively,
+    /// scanning sizes first so `reporter` receives accurate overall progress.
+    pub async fn remove_batch_with_progress(
+        &mut self,
+        roots: &[String],
+        mut reporter: Option<&mut ProgressReporter>,
+    ) -> Result<usize> {
+        enum DeleteOp {
+            File {
+                path: String,
+                display_name: String,
+                size: u64,
+            },
+            Dir {
+                path: String,
+            },
         }
 
-        // Iterative post-order traversal to avoid async recursion boxing.
-        let mut stack: Vec<(String, bool)> = vec![(root.to_string(), false)];
-        while let Some((dir, expanded)) = stack.pop() {
-            if expanded {
-                self.rmdir(&dir).await?;
-                continue;
-            }
-            stack.push((dir.clone(), true));
-            let entries = self.readdir(&dir).await?;
-            for entry in entries {
-                let child = join_remote_path(&dir, &entry.name);
-                if entry.attrs.is_dir() && !entry.attrs.is_symlink() {
-                    stack.push((child, false));
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = true;
+            r.emit_now();
+        }
+
+        let mut plan: Vec<DeleteOp> = Vec::new();
+        let mut files_total = 0usize;
+        let mut bytes_total = 0u64;
+
+        for root in roots {
+            let attrs = self.lstat(root).await?;
+            let root_name = Path::new(root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.clone());
+            if !attrs.is_dir() || attrs.is_symlink() {
+                let size = if attrs.is_symlink() {
+                    0
                 } else {
-                    self.remove_file(&child).await?;
+                    attrs.size.unwrap_or(0)
+                };
+                plan.push(DeleteOp::File {
+                    path: root.clone(),
+                    display_name: root_name,
+                    size,
+                });
+                files_total += 1;
+                bytes_total = bytes_total.saturating_add(size);
+            } else {
+                // Iterative post-order traversal to emit children before their parent rmdir.
+                let mut stack: Vec<(String, bool)> = vec![(root.clone(), false)];
+                while let Some((dir, expanded)) = stack.pop() {
+                    if expanded {
+                        plan.push(DeleteOp::Dir { path: dir });
+                        continue;
+                    }
+                    stack.push((dir.clone(), true));
+                    let entries = self.readdir(&dir).await?;
+                    for entry in entries {
+                        let child = join_remote_path(&dir, &entry.name);
+                        if entry.attrs.is_dir() && !entry.attrs.is_symlink() {
+                            stack.push((child, false));
+                        } else {
+                            let size = if entry.attrs.is_symlink() {
+                                0
+                            } else {
+                                entry.attrs.size.unwrap_or(0)
+                            };
+                            plan.push(DeleteOp::File {
+                                path: child,
+                                display_name: entry.name,
+                                size,
+                            });
+                            files_total += 1;
+                            bytes_total = bytes_total.saturating_add(size);
+                        }
+                        if let Some(ref mut r) = reporter {
+                            r.progress.files_total = files_total;
+                            r.progress.bytes_total = bytes_total;
+                            r.emit_throttled();
+                        }
+                    }
+                }
+            }
+            if let Some(ref mut r) = reporter {
+                r.progress.files_total = files_total;
+                r.progress.bytes_total = bytes_total;
+                r.emit_throttled();
+            }
+        }
+
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = false;
+            r.progress.files_total = files_total;
+            r.progress.bytes_total = bytes_total;
+            r.emit_now();
+        }
+
+        for op in plan {
+            match op {
+                DeleteOp::File {
+                    path,
+                    display_name,
+                    size,
+                } => {
+                    if let Some(ref mut r) = reporter {
+                        r.set_current_item(display_name);
+                    }
+                    self.remove_file(&path).await?;
+                    if let Some(ref mut r) = reporter {
+                        r.add_bytes(size);
+                        r.finish_file();
+                    }
+                }
+                DeleteOp::Dir { path } => {
+                    self.rmdir(&path).await?;
                 }
             }
         }
+        if let Some(ref mut r) = reporter {
+            r.emit_now();
+        }
+        Ok(roots.len())
+    }
+
+    /// Removes a remote file, symlink, or directory tree iteratively.
+    #[cfg(test)]
+    pub async fn remove_recursive(&mut self, root: &str) -> Result<()> {
+        self.remove_batch_with_progress(&[root.to_string()], None)
+            .await?;
         Ok(())
     }
 

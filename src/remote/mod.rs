@@ -327,6 +327,7 @@ enum SftpCommand {
     DownloadFile {
         remote_path: String,
         local_path: PathBuf,
+        progress: Option<(mpsc::UnboundedSender<TransferProgress>, String, String, u64)>,
         reply: oneshot::Sender<Result<u64>>,
     },
     UploadFile {
@@ -370,6 +371,7 @@ enum SftpCommand {
     },
     DeleteEntries {
         targets: Vec<PathBuf>,
+        progress: Option<(mpsc::UnboundedSender<TransferProgress>, String)>,
         reply: oneshot::Sender<Result<usize>>,
     },
     MoveEntries {
@@ -798,6 +800,17 @@ impl SshSession {
         size: u64,
         mtime: Option<SystemTime>,
     ) -> Result<PathBuf> {
+        self.fetch_to_cache_with_progress(remote_path, size, mtime, None)
+            .await
+    }
+
+    pub async fn fetch_to_cache_with_progress(
+        &self,
+        remote_path: &Path,
+        size: u64,
+        mtime: Option<SystemTime>,
+        progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    ) -> Result<PathBuf> {
         let mut h = DefaultHasher::new();
         remote_path.hash(&mut h);
         size.hash(&mut h);
@@ -822,10 +835,12 @@ impl SshSession {
             NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let (reply, rx) = oneshot::channel();
+        let transport = format!("SSH ← {}", self.display_label());
         self.sftp_tx
             .send(SftpCommand::DownloadFile {
                 remote_path: remote_path.to_string_lossy().into_owned(),
                 local_path: tmp.clone(),
+                progress: progress_tx.map(|tx| (tx, transport, name, size)),
                 reply,
             })
             .map_err(|_| anyhow!("SFTP session closed"))?;
@@ -946,10 +961,20 @@ impl SshSession {
     }
 
     pub async fn delete_entries(&self, targets: &[PathBuf]) -> Result<usize> {
+        self.delete_entries_with_progress(targets, None).await
+    }
+
+    pub async fn delete_entries_with_progress(
+        &self,
+        targets: &[PathBuf],
+        progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    ) -> Result<usize> {
         let (reply, rx) = oneshot::channel();
+        let transport = format!("SSH {}", self.display_label());
         self.sftp_tx
             .send(SftpCommand::DeleteEntries {
                 targets: targets.to_vec(),
+                progress: progress_tx.map(|tx| (tx, transport)),
                 reply,
             })
             .map_err(|_| anyhow!("SFTP session closed"))?;
@@ -1064,6 +1089,16 @@ impl SshSession {
     }
 
     fn spawn_remote_command(&self, shell_cmd: &str) -> Result<Child> {
+        self.spawn_remote_command_with_stdio(shell_cmd, Stdio::null())
+    }
+
+    /// Spawns a remote shell command with both stdout and stderr piped (used for
+    /// streaming progress from remote `rsync` runs).
+    pub fn spawn_remote_command_piped(&self, shell_cmd: &str) -> Result<Child> {
+        self.spawn_remote_command_with_stdio(shell_cmd, Stdio::piped())
+    }
+
+    fn spawn_remote_command_with_stdio(&self, shell_cmd: &str, stdout: Stdio) -> Result<Child> {
         let mut cmd = Command::new("ssh");
         cmd.args([
             "-T",
@@ -1079,10 +1114,35 @@ impl SshSession {
             .arg("--")
             .arg(shell_cmd)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         Ok(cmd.spawn()?)
+    }
+
+    /// Builds the `-e` SSH transport command passed to `rsync` so transfers reuse
+    /// this session's authenticated OpenSSH ControlMaster socket.
+    pub fn rsync_rsh_command(&self) -> String {
+        let sock = self.control_socket.to_string_lossy();
+        let cp_arg = if sock.contains(' ') {
+            shell_quote(&format!("ControlPath={sock}"))
+        } else {
+            format!("ControlPath={sock}")
+        };
+        let mut parts = vec![
+            "ssh".to_string(),
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            "ControlMaster=no".to_string(),
+            "-o".to_string(),
+            cp_arg,
+        ];
+        if let Some(port) = self.target.port {
+            parts.push("-p".to_string());
+            parts.push(port.to_string());
+        }
+        parts.join(" ")
     }
 
     pub async fn run_remote_command(&self, shell_cmd: &str) -> Result<std::process::Output> {
@@ -1372,21 +1432,57 @@ async fn run_sftp_actor(
             SftpCommand::DownloadFile {
                 remote_path,
                 local_path,
+                progress,
                 reply,
             } => {
+                let mut reporter = progress.map(|(tx, transport, name, size)| {
+                    let mut p = TransferProgress::new(TransferKind::Download, transport, true);
+                    p.files_total = 1;
+                    p.bytes_total = size;
+                    p.current_item = name;
+                    ProgressReporter::new(Some(tx), p)
+                });
                 let mut res = channel
                     .client
-                    .download_file_cancellable(&remote_path, &local_path, || reply.is_closed())
+                    .download_file_with_progress(
+                        &remote_path,
+                        &local_path,
+                        || reply.is_closed(),
+                        |delta| {
+                            if let Some(ref mut r) = reporter {
+                                r.add_bytes(delta);
+                            }
+                        },
+                    )
                     .await;
                 if let Err(ref e) = res
                     && !reply.is_closed()
                     && is_transport_error(e)
                     && try_reopen_channel(&mut channel, &reconnect_info).await
                 {
+                    if let Some(ref mut r) = reporter {
+                        r.progress.bytes_done = 0;
+                        r.emit_now();
+                    }
                     res = channel
                         .client
-                        .download_file_cancellable(&remote_path, &local_path, || reply.is_closed())
+                        .download_file_with_progress(
+                            &remote_path,
+                            &local_path,
+                            || reply.is_closed(),
+                            |delta| {
+                                if let Some(ref mut r) = reporter {
+                                    r.add_bytes(delta);
+                                }
+                            },
+                        )
                         .await;
+                }
+                if res.is_ok()
+                    && let Some(ref mut r) = reporter
+                {
+                    r.finish_file();
+                    r.emit_now();
                 }
                 let _ = reply.send(res);
             }
@@ -1534,19 +1630,30 @@ async fn run_sftp_actor(
                 .await;
                 let _ = reply.send(res);
             }
-            SftpCommand::DeleteEntries { targets, reply } => {
-                let res = async {
-                    let mut count = 0;
-                    for t in &targets {
-                        channel
-                            .client
-                            .remove_recursive(&t.to_string_lossy())
-                            .await?;
-                        count += 1;
-                    }
-                    Ok(count)
+            SftpCommand::DeleteEntries {
+                targets,
+                progress,
+                reply,
+            } => {
+                let mut reporter = progress.map(|(tx, transport)| {
+                    ProgressReporter::new(
+                        Some(tx),
+                        TransferProgress::new(TransferKind::Delete, transport, true),
+                    )
+                });
+                let roots: Vec<String> = targets
+                    .iter()
+                    .map(|t| t.to_string_lossy().into_owned())
+                    .collect();
+                let res = channel
+                    .client
+                    .remove_batch_with_progress(&roots, reporter.as_mut())
+                    .await;
+                if let Err(ref e) = res
+                    && is_transport_error(e)
+                {
+                    let _ = try_reopen_channel(&mut channel, &reconnect_info).await;
                 }
-                .await;
                 let _ = reply.send(res);
             }
             SftpCommand::MoveEntries {

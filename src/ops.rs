@@ -30,6 +30,12 @@ pub enum TransferKind {
     RemoteCopy,
     RemoteMove,
     CrossHost,
+    Delete,
+    Trash,
+    Symlink,
+    Rename,
+    Create,
+    Rsync,
 }
 
 impl TransferKind {
@@ -40,6 +46,12 @@ impl TransferKind {
             Self::Upload => "Uploading",
             Self::Download => "Downloading",
             Self::CrossHost => "Transferring",
+            Self::Delete => "Deleting",
+            Self::Trash => "Trashing",
+            Self::Symlink => "Linking",
+            Self::Rename => "Renaming",
+            Self::Create => "Creating",
+            Self::Rsync => "Syncing",
         }
     }
 
@@ -52,6 +64,12 @@ impl TransferKind {
             Self::RemoteCopy => "remote_copy",
             Self::RemoteMove => "remote_move",
             Self::CrossHost => "cross_host",
+            Self::Delete => "delete",
+            Self::Trash => "trash",
+            Self::Symlink => "symlink",
+            Self::Rename => "rename",
+            Self::Create => "create",
+            Self::Rsync => "rsync",
         }
     }
 }
@@ -67,6 +85,10 @@ pub struct TransferProgress {
     pub files_total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    pub percent_override: Option<u8>,
+    pub speed_override: Option<String>,
+    pub excluded_count: usize,
+    pub dry_run: bool,
     pub started_at: Instant,
 }
 
@@ -82,11 +104,18 @@ impl TransferProgress {
             files_total: 0,
             bytes_done: 0,
             bytes_total: 0,
+            percent_override: None,
+            speed_override: None,
+            excluded_count: 0,
+            dry_run: false,
             started_at: Instant::now(),
         }
     }
 
     pub fn percent(&self) -> Option<u8> {
+        if let Some(pct) = self.percent_override {
+            return Some(pct.min(100));
+        }
         if self.scanning {
             return None;
         }
@@ -112,12 +141,32 @@ impl TransferProgress {
         }
     }
 
+    pub fn speed_label(&self) -> Option<String> {
+        if let Some(ref s) = self.speed_override {
+            return Some(s.clone());
+        }
+        self.bytes_per_sec().map(|bps| format!("{}/s", format_size(bps)))
+    }
+
     pub fn title(&self) -> String {
-        format!(" {} ({}) ", self.kind.verb(), self.transport)
+        let mut t = if self.dry_run {
+            format!(" {} dry-run ({})", self.kind.verb(), self.transport)
+        } else {
+            format!(" {} ({})", self.kind.verb(), self.transport)
+        };
+        if self.excluded_count > 0 {
+            t.push_str(&format!(" · {} excl", self.excluded_count));
+        }
+        t.push(' ');
+        t
     }
 
     pub fn compact_status(&self) -> String {
-        let head = format!("{} ({})", self.kind.verb(), self.transport);
+        let head = if self.dry_run {
+            format!("{} dry-run ({})", self.kind.verb(), self.transport)
+        } else {
+            format!("{} ({})", self.kind.verb(), self.transport)
+        };
         if self.scanning {
             if self.files_total > 0 || self.bytes_total > 0 {
                 return format!(
@@ -142,8 +191,8 @@ impl TransferProgress {
         } else if self.bytes_done > 0 {
             parts.push(format_size(self.bytes_done));
         }
-        if let Some(bps) = self.bytes_per_sec() {
-            parts.push(format!("({}/s)", format_size(bps)));
+        if let Some(speed) = self.speed_label() {
+            parts.push(format!("({speed})"));
         }
         if self.files_total > 1 {
             parts.push(format!(
@@ -151,6 +200,9 @@ impl TransferProgress {
                 self.files_done.min(self.files_total),
                 self.files_total
             ));
+        }
+        if self.excluded_count > 0 {
+            parts.push(format!("({} excl)", self.excluded_count));
         }
         let mut line = parts.join(" ");
         if !self.current_item.is_empty() {
@@ -590,12 +642,29 @@ pub fn move_entries_with_progress(
     Ok(count)
 }
 
+#[cfg(test)]
 pub fn symlink_entries(sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
+    symlink_entries_with_progress(sources, dest_dir, None)
+}
+
+pub fn symlink_entries_with_progress(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+) -> Result<usize> {
+    let mut reporter = progress_tx.map(|tx| {
+        let mut p = TransferProgress::new(TransferKind::Symlink, "Local", false);
+        p.files_total = sources.len();
+        ProgressReporter::new(Some(tx), p)
+    });
     let mut count = 0;
     for src in sources {
         let Some(name) = src.file_name() else {
             continue;
         };
+        if let Some(ref mut r) = reporter {
+            r.set_current_item(name.to_string_lossy().into_owned());
+        }
         let target = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
         let dst = unique_dest_path(dest_dir, name);
         std::os::unix::fs::symlink(&target, &dst).with_context(|| {
@@ -606,25 +675,143 @@ pub fn symlink_entries(sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
             )
         })?;
         count += 1;
+        if let Some(ref mut r) = reporter {
+            r.finish_file();
+        }
+    }
+    if let Some(ref mut r) = reporter {
+        r.emit_now();
     }
     Ok(count)
+}
+
+fn remove_path_with_progress(
+    target: &Path,
+    reporter: &mut Option<&mut ProgressReporter>,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(target)
+        .with_context(|| format!("failed to inspect {}", target.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        let size = if meta.file_type().is_symlink() {
+            0
+        } else {
+            meta.len()
+        };
+        if let Some(r) = reporter
+            && let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned())
+        {
+            r.set_current_item(name);
+        }
+        fs::remove_file(target)
+            .with_context(|| format!("failed to remove {}", target.display()))?;
+        if let Some(r) = reporter {
+            r.add_bytes(size);
+            r.finish_file();
+        }
+        return Ok(());
+    }
+
+    // Iterative post-order directory removal so progress updates per file without stack overflow.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(target.to_path_buf(), false)];
+    while let Some((dir, expanded)) = stack.pop() {
+        if expanded {
+            fs::remove_dir(&dir)
+                .with_context(|| format!("failed to remove directory {}", dir.display()))?;
+            continue;
+        }
+        stack.push((dir.clone(), true));
+        for entry in
+            fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
+        {
+            let entry = entry?;
+            let child = entry.path();
+            let cmeta = fs::symlink_metadata(&child)
+                .with_context(|| format!("failed to inspect {}", child.display()))?;
+            if cmeta.is_dir() && !cmeta.file_type().is_symlink() {
+                stack.push((child, false));
+            } else {
+                let size = if cmeta.file_type().is_symlink() {
+                    0
+                } else {
+                    cmeta.len()
+                };
+                if let Some(r) = reporter {
+                    r.set_current_item(entry.file_name().to_string_lossy().into_owned());
+                }
+                fs::remove_file(&child)
+                    .with_context(|| format!("failed to remove {}", child.display()))?;
+                if let Some(r) = reporter {
+                    r.add_bytes(size);
+                    r.finish_file();
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn delete_entries(targets: &[PathBuf]) -> Result<usize> {
+    delete_entries_with_progress(targets, None)
+}
+
+pub fn delete_entries_with_progress(
+    targets: &[PathBuf],
+    progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+) -> Result<usize> {
+    let mut reporter_owner = progress_tx.map(|tx| {
+        ProgressReporter::new(
+            Some(tx),
+            TransferProgress::new(TransferKind::Delete, "Local", false),
+        )
+    });
+    if let Some(ref mut r) = reporter_owner {
+        scan_local_totals(targets, Some(r));
+    }
+
     let mut count = 0;
     for target in targets {
-        remove_path(target)?;
+        let mut rep = reporter_owner.as_mut();
+        remove_path_with_progress(target, &mut rep)?;
         count += 1;
+    }
+    if let Some(ref mut r) = reporter_owner {
+        r.emit_now();
     }
     Ok(count)
 }
 
-pub fn trash_entries(targets: &[PathBuf]) -> Result<usize> {
+pub fn trash_entries_with_progress(
+    targets: &[PathBuf],
+    progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+) -> Result<usize> {
     if targets.is_empty() {
         return Ok(0);
     }
-    trash::delete_all(targets).context("failed to move item(s) to Trash")?;
-    Ok(targets.len())
+    let mut reporter = progress_tx.map(|tx| {
+        let mut p = TransferProgress::new(TransferKind::Trash, "Local", false);
+        p.files_total = targets.len();
+        ProgressReporter::new(Some(tx), p)
+    });
+    let mut count = 0;
+    for target in targets {
+        if let Some(ref mut r) = reporter {
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.display().to_string());
+            r.set_current_item(name);
+        }
+        trash::delete(target)
+            .with_context(|| format!("failed to move {} to Trash", target.display()))?;
+        count += 1;
+        if let Some(ref mut r) = reporter {
+            r.finish_file();
+        }
+    }
+    if let Some(ref mut r) = reporter {
+        r.emit_now();
+    }
+    Ok(count)
 }
 
 pub fn apply_bulk_rename(originals: &[PathBuf], new_names: &[String]) -> Result<usize> {
@@ -1140,5 +1327,33 @@ mod tests {
         assert_eq!(last.percent(), Some(100));
         assert!(last.compact_status().contains("Copying (Local)"));
         assert!(last.compact_status().contains("100%"));
+    }
+
+    #[test]
+    fn delete_entries_with_progress_removes_tree_and_reports_progress() {
+        let root = TempDir::new().unwrap();
+        let folder = root.path().join("doomed");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("one.bin"), vec![1u8; 2048]).unwrap();
+        fs::write(folder.join("nested/two.bin"), vec![2u8; 6144]).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let count =
+            delete_entries_with_progress(std::slice::from_ref(&folder), Some(tx)).unwrap();
+        assert_eq!(count, 1);
+        assert!(!folder.exists());
+
+        let mut updates = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            updates.push(p);
+        }
+        let last = updates.last().unwrap();
+        assert_eq!(last.kind, TransferKind::Delete);
+        assert_eq!(last.files_total, 2);
+        assert_eq!(last.files_done, 2);
+        assert_eq!(last.bytes_total, 2048 + 6144);
+        assert_eq!(last.bytes_done, 2048 + 6144);
+        assert_eq!(last.percent(), Some(100));
+        assert!(last.compact_status().contains("Deleting (Local)"));
     }
 }
