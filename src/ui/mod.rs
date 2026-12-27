@@ -1,19 +1,24 @@
 use std::sync::atomic::Ordering;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui_image::{Image, Resize, StatefulImage};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, FuzzyState, InputMode, PreviewState, SshPickerEntry, SshPickerState};
+use crate::app::{
+    App, FuzzyState, InputMode, MainPaneKind, PreviewState, ProjectFocus, SshPickerEntry,
+    SshPickerState, WorkspaceMode,
+};
 use crate::config::lua_runtime::{BarContext, BarEvaluator};
 use crate::config::{
-    BarItem, BarPosition, BarSlot, BarWidget, BorderStyle, IconConfig, ListColumn, PaneKind,
-    StyledSegment, ThemeConfig, TitleAlignment, UiConfig,
+    BarItem, BarPosition, BarSlot, BarWidget, BorderStyle, IconConfig, LineNumberMode, ListColumn,
+    PaneKind, SidebarSide, StyledSegment, ThemeConfig, TitleAlignment, UiConfig,
 };
+use crate::editor::EditorMode;
+use crate::editor::motion::{display_col, ensure_cursor_visible, line_char_len};
 use crate::fs_entry::{
     FileEntry, FileKind, abbreviate_home, format_permissions, format_size, format_time,
 };
@@ -38,6 +43,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
     }
 
     let filter_active = matches!(app.mode, InputMode::Filter(_));
+    let editor_prompt_active = app.is_editor_prompt_active();
+    let bottom_prompt_active = filter_active || editor_prompt_active;
     let mut top_bars: Vec<bool> = Vec::new(); // true = header, false = status
     let mut bottom_bars: Vec<bool> = Vec::new();
 
@@ -54,8 +61,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
         }
     }
 
-    let extra_filter_row = filter_active && bottom_bars.is_empty();
-    let bottom_rows = bottom_bars.len() + usize::from(extra_filter_row);
+    let extra_prompt_row = bottom_prompt_active && bottom_bars.is_empty();
+    let bottom_rows = bottom_bars.len() + usize::from(extra_prompt_row);
 
     let mut v_constraints: Vec<Constraint> = Vec::with_capacity(top_bars.len() + 1 + bottom_rows);
     for _ in 0..top_bars.len() {
@@ -88,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
     render_panes(frame, panes_area, app);
 
     let bottom_start = top_bars.len() + 1;
-    if extra_filter_row {
+    if extra_prompt_row {
         if let InputMode::Filter(ref prompt) = app.mode {
             render_filter_bar(
                 frame,
@@ -96,6 +103,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
                 prompt,
                 app.entries.len(),
                 app.all_entries.len(),
+                &app.config.theme,
+            );
+        } else if let EditorMode::Command(ref prompt) = app.editor.mode {
+            render_command_bar(frame, v_chunks[bottom_start], prompt, &app.config.theme);
+        } else if let EditorMode::Search {
+            ref prompt,
+            forward,
+            ..
+        } = app.editor.mode
+        {
+            render_search_bar(
+                frame,
+                v_chunks[bottom_start],
+                prompt,
+                forward,
+                app.editor.active_search_match_index(),
+                app.editor.search_matches.len(),
                 &app.config.theme,
             );
         }
@@ -109,6 +133,33 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
                     prompt,
                     app.entries.len(),
                     app.all_entries.len(),
+                    &app.config.theme,
+                );
+            } else if is_last
+                && editor_prompt_active
+                && let EditorMode::Command(ref prompt) = app.editor.mode
+            {
+                render_command_bar(
+                    frame,
+                    v_chunks[bottom_start + idx],
+                    prompt,
+                    &app.config.theme,
+                );
+            } else if is_last
+                && editor_prompt_active
+                && let EditorMode::Search {
+                    ref prompt,
+                    forward,
+                    ..
+                } = app.editor.mode
+            {
+                render_search_bar(
+                    frame,
+                    v_chunks[bottom_start + idx],
+                    prompt,
+                    forward,
+                    app.editor.active_search_match_index(),
+                    app.editor.search_matches.len(),
                     &app.config.theme,
                 );
             } else {
@@ -169,6 +220,7 @@ fn make_pane_block<'a>(
     theme: &ThemeConfig,
     pane_idx: usize,
     area_width: u16,
+    focused: bool,
 ) -> Block<'a> {
     let (borders, border_type) = match ui.borders {
         BorderStyle::Rounded => (Borders::ALL, BorderType::Rounded),
@@ -185,17 +237,26 @@ fn make_pane_block<'a>(
         BorderStyle::None => (Borders::NONE, BorderType::Plain),
     };
 
+    let border_color = if focused { theme.accent } else { theme.border };
     let mut block = Block::default()
         .borders(borders)
         .border_type(border_type)
-        .border_style(Style::default().fg(theme.border));
+        .border_style(Style::default().fg(border_color));
 
     if borders.contains(Borders::TOP) && ui.titles != TitleAlignment::Hidden {
         let fitted = truncate_right(&title, area_width.saturating_sub(2) as usize);
+        let title_style = if focused {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let span = Span::styled(fitted, title_style);
         let line = match ui.titles {
-            TitleAlignment::Left => Line::from(fitted).left_aligned(),
-            TitleAlignment::Center => Line::from(fitted).centered(),
-            TitleAlignment::Right => Line::from(fitted).right_aligned(),
+            TitleAlignment::Left => Line::from(span).left_aligned(),
+            TitleAlignment::Center => Line::from(span).centered(),
+            TitleAlignment::Right => Line::from(span).right_aligned(),
             TitleAlignment::Hidden => unreachable!(),
         };
         block = block.title(line);
@@ -206,10 +267,24 @@ fn make_pane_block<'a>(
 
 fn render_panes(frame: &mut Frame, area: Rect, app: &mut App) {
     app.list_area = Rect::default();
+    app.list_inner_area = Rect::default();
+    app.parent_inner_area = Rect::default();
     app.preview_area = Rect::default();
+    app.editor_area = Rect::default();
+    app.editor_text_area = Rect::default();
+    app.editor_tab_hits.clear();
+
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    if app.workspace == WorkspaceMode::Project {
+        render_project_panes(frame, area, app);
+        return;
+    }
 
     let panes = app.config.ui.panes.clone();
-    if panes.is_empty() || area.width == 0 || area.height == 0 {
+    if panes.is_empty() {
         return;
     }
 
@@ -237,14 +312,625 @@ fn render_panes(frame: &mut Frame, area: Rect, app: &mut App) {
             PaneKind::Parent => render_parent_list(frame, pane_area, app, pane_idx),
             PaneKind::List => {
                 app.list_area = pane_area;
-                render_file_list(frame, pane_area, app, pane_idx);
+                render_file_list(frame, pane_area, app, pane_idx, false);
             }
             PaneKind::Preview => {
                 app.preview_area = pane_area;
-                render_preview(frame, pane_area, app, pane_idx);
+                render_preview(frame, pane_area, app, pane_idx, false);
             }
         }
     }
+}
+
+fn render_project_panes(frame: &mut Frame, area: Rect, app: &mut App) {
+    let sidebar_focused = app.project_focus == ProjectFocus::Sidebar;
+    let main_focused = app.project_focus == ProjectFocus::Main;
+    let gap = app.config.ui.pane_gap;
+
+    let (sidebar_slot, main_slot) = if app.sidebar_visible {
+        let side_pct = app.config.project.sidebar_ratio.clamp(15, 50);
+        let main_pct = 100u16.saturating_sub(side_pct);
+        let left_is_sidebar = app.config.project.sidebar == SidebarSide::Left;
+
+        let mut constraints = Vec::with_capacity(3);
+        let first_pct = if left_is_sidebar { side_pct } else { main_pct };
+        let second_pct = if left_is_sidebar { main_pct } else { side_pct };
+        constraints.push(Constraint::Percentage(first_pct));
+        if gap > 0 {
+            constraints.push(Constraint::Length(gap));
+        }
+        constraints.push(Constraint::Percentage(second_pct));
+
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(area);
+
+        let first = chunks[0];
+        let second = chunks[chunks.len() - 1];
+        if left_is_sidebar {
+            (Some((first, 0usize)), (second, 1usize))
+        } else {
+            (Some((second, 1usize)), (first, 0usize))
+        }
+    } else {
+        (None, (area, 0usize))
+    };
+
+    if let Some((side_area, pane_idx)) = sidebar_slot {
+        app.list_area = side_area;
+        render_file_list(frame, side_area, app, pane_idx, sidebar_focused);
+    }
+
+    let (main_area, main_idx) = main_slot;
+    match app.main_pane {
+        MainPaneKind::Editor => {
+            app.editor_area = main_area;
+            render_editor_pane(frame, main_area, app, main_idx, main_focused);
+        }
+        MainPaneKind::Preview => {
+            app.preview_area = main_area;
+            render_preview(frame, main_area, app, main_idx, main_focused);
+        }
+    }
+}
+
+fn render_editor_pane(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    pane_idx: usize,
+    focused: bool,
+) {
+    let title = if let Some(buf) = app.editor.active_buffer() {
+        let dirty = if buf.dirty { " [+]" } else { "" };
+        format!(
+            " {}{} — {} ({} lines) ",
+            buf.display_name(),
+            dirty,
+            buf.syntax_name(),
+            buf.line_count()
+        )
+    } else {
+        " Editor ".to_string()
+    };
+
+    let block = make_pane_block(
+        title,
+        &app.config.ui,
+        &app.config.theme,
+        pane_idx,
+        area.width,
+        focused,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if app.editor.buffers.is_empty() {
+        let msg = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  No file open",
+                Style::default()
+                    .fg(app.config.theme.fg)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Press Tab / Ctrl-w to focus the sidebar and press Enter on a file,",
+                Style::default().fg(app.config.theme.muted),
+            )),
+            Line::from(Span::styled(
+                "  or press :e <path> to open a file directly.",
+                Style::default().fg(app.config.theme.muted),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(msg), inner);
+        return;
+    }
+
+    // Optional 1-row buffer tab strip when there's room.
+    let (tab_area, body_area) = if inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, inner)
+    };
+
+    if let Some(tabs) = tab_area {
+        let (mode_label, mode_bg) = if !focused {
+            (format!(" {} ", app.editor.mode.lua_name().to_ascii_uppercase()), app.config.theme.muted)
+        } else {
+            match app.editor.mode {
+                EditorMode::Normal => (" NORMAL ".to_string(), app.config.theme.accent),
+                EditorMode::Insert => (" INSERT ".to_string(), app.config.theme.success),
+                EditorMode::Visual { linewise: false, .. } => {
+                    (" VISUAL ".to_string(), app.config.theme.image)
+                }
+                EditorMode::Visual { linewise: true, .. } => {
+                    (" V-LINE ".to_string(), app.config.theme.image)
+                }
+                EditorMode::Command(_) => (" COMMAND ".to_string(), app.config.theme.warning),
+                EditorMode::Search { .. } => (" SEARCH ".to_string(), app.config.theme.warning),
+            }
+        };
+
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mode_w = mode_label.width() as u16;
+        let mut cur_x = tabs.x;
+        let max_x = tabs.x.saturating_add(tabs.width);
+
+        if cur_x < max_x {
+            spans.push(Span::styled(
+                mode_label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(mode_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            cur_x = cur_x.saturating_add(mode_w);
+        }
+        if cur_x < max_x {
+            spans.push(Span::styled(" ", Style::default().bg(app.config.theme.header_bg)));
+            cur_x = cur_x.saturating_add(1);
+        }
+
+        // Reserve right-side cursor/pending info if there's room.
+        let pending = app.editor.pending_display();
+        let right_info = if let Some(buf) = app.editor.active_buffer() {
+            if pending.is_empty() {
+                format!(" Ln {}, Col {} ", buf.cursor.line + 1, buf.cursor.col + 1)
+            } else {
+                format!(" [{pending}]  Ln {}, Col {} ", buf.cursor.line + 1, buf.cursor.col + 1)
+            }
+        } else {
+            String::new()
+        };
+        let right_w = right_info.width() as u16;
+        let tabs_max_x = if tabs.width > mode_w + right_w + 12 {
+            max_x.saturating_sub(right_w)
+        } else {
+            max_x
+        };
+
+        for (idx, buf) in app.editor.buffers.iter().enumerate() {
+            if idx > 0 {
+                if cur_x < tabs_max_x {
+                    spans.push(Span::styled("│", Style::default().fg(app.config.theme.border)));
+                    cur_x = cur_x.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if cur_x >= tabs_max_x {
+                break;
+            }
+            let is_active = idx == app.editor.active;
+            let dirty = if buf.dirty { " [+]" } else { "" };
+            let label = format!(" {}{} ", buf.display_name(), dirty);
+            let label_w = label.width() as u16;
+            let vis_w = label_w.min(tabs_max_x.saturating_sub(cur_x));
+            if vis_w > 0 {
+                app.editor_tab_hits
+                    .push((Rect::new(cur_x, tabs.y, vis_w, 1), idx));
+            }
+            cur_x = cur_x.saturating_add(vis_w);
+            let style = if is_active {
+                Style::default()
+                    .fg(app.config.theme.accent)
+                    .bg(app.config.theme.selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(app.config.theme.muted)
+                    .bg(app.config.theme.header_bg)
+            };
+            let fitted = if vis_w < label_w {
+                truncate_right(&label, vis_w as usize)
+            } else {
+                label
+            };
+            spans.push(Span::styled(fitted, style));
+        }
+
+        if tabs_max_x < max_x && !right_info.is_empty() {
+            let pad = tabs_max_x.saturating_sub(cur_x) as usize;
+            if pad > 0 {
+                spans.push(Span::styled(
+                    " ".repeat(pad),
+                    Style::default().bg(app.config.theme.header_bg),
+                ));
+            }
+            spans.push(Span::styled(
+                right_info,
+                Style::default()
+                    .fg(app.config.theme.muted)
+                    .bg(app.config.theme.header_bg),
+            ));
+        }
+
+        let tab_bar = Paragraph::new(Line::from(spans))
+            .style(Style::default().bg(app.config.theme.header_bg));
+        frame.render_widget(tab_bar, tabs);
+    }
+
+    let line_numbers = app.config.project.line_numbers;
+    let tab_width = app.config.project.tab_width;
+    let syntax_theme = app.config.preview.syntax_theme.clone();
+    let theme = app.config.theme.clone();
+
+    let total_lines = app
+        .editor
+        .active_buffer()
+        .map(|b| b.line_count())
+        .unwrap_or(1);
+    let num_digits = total_lines.max(1).to_string().len().max(3);
+    let gutter_w: u16 = match line_numbers {
+        LineNumberMode::Off => 0,
+        LineNumberMode::Absolute | LineNumberMode::Relative => (num_digits + 2) as u16,
+    };
+
+    let viewport_rows = body_area.height as usize;
+    let text_cols = body_area.width.saturating_sub(gutter_w) as usize;
+    app.editor.viewport_rows = viewport_rows;
+    app.editor.viewport_cols = text_cols;
+    app.editor_text_area = Rect::new(
+        body_area.x.saturating_add(gutter_w),
+        body_area.y,
+        text_cols as u16,
+        body_area.height,
+    );
+
+    let is_prompt_mode = matches!(
+        app.editor.mode,
+        EditorMode::Command(_) | EditorMode::Search { .. }
+    );
+    let visual_sel = app.editor.visual_selection();
+    let active_match_idx = app.editor.active_search_match_index();
+    let search_matches = app.editor.search_matches.clone();
+    let Some(buf) = app.editor.active_buffer_mut() else {
+        return;
+    };
+
+    ensure_cursor_visible(
+        &buf.rope,
+        buf.cursor,
+        &mut buf.scroll_y,
+        &mut buf.scroll_x,
+        viewport_rows,
+        text_cols,
+        tab_width,
+    );
+
+    let start_line = buf.scroll_y;
+    let end_line = (start_line + viewport_rows).min(buf.rope.len_lines());
+    let highlighted =
+        buf.highlighter
+            .highlight_range(&buf.rope, start_line, end_line, &syntax_theme, tab_width);
+
+    let cursor_line = buf.cursor.line;
+    let scroll_x = buf.scroll_x;
+    let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(viewport_rows);
+
+    for row in 0..viewport_rows {
+        let line_idx = start_line + row;
+        if line_idx >= end_line {
+            let mut spans = Vec::new();
+            if gutter_w > 0 {
+                spans.push(Span::styled(
+                    format!(" {:>width$} ", "~", width = num_digits),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            rendered_lines.push(Line::from(spans));
+            continue;
+        }
+
+        let is_cur_line = line_idx == cursor_line;
+        let mut row_spans: Vec<Span<'static>> = Vec::new();
+
+        if gutter_w > 0 {
+            let num = match line_numbers {
+                LineNumberMode::Off => unreachable!(),
+                LineNumberMode::Absolute => line_idx + 1,
+                LineNumberMode::Relative => {
+                    if is_cur_line {
+                        line_idx + 1
+                    } else {
+                        line_idx.abs_diff(cursor_line)
+                    }
+                }
+            };
+            let g_style = if is_cur_line && focused {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            row_spans.push(Span::styled(
+                format!(" {num:>width$} ", width = num_digits),
+                g_style,
+            ));
+        }
+
+        // Compute display-cell overlay intervals for visual selection & search matches.
+        let mut visual_cells: Option<(usize, usize)> = None;
+        if let Some((sel_start, sel_end, linewise)) = visual_sel
+            && line_idx >= sel_start.line
+            && line_idx <= sel_end.line
+        {
+            if linewise {
+                visual_cells = Some((0, usize::MAX));
+            } else {
+                let len = line_char_len(&buf.rope, line_idx);
+                let c_start = if line_idx == sel_start.line {
+                    display_col(&buf.rope, line_idx, sel_start.col, tab_width)
+                } else {
+                    0
+                };
+                let c_end = if line_idx == sel_end.line {
+                    display_col(&buf.rope, line_idx, (sel_end.col + 1).min(len), tab_width)
+                        .max(c_start + 1)
+                } else {
+                    display_col(&buf.rope, line_idx, len, tab_width).max(c_start + 1)
+                };
+                visual_cells = Some((c_start, c_end));
+            }
+        }
+
+        let line_matches: Vec<(usize, usize, bool)> = search_matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.line == line_idx)
+            .map(|(mi, m)| {
+                let c_start = display_col(&buf.rope, line_idx, m.start_col, tab_width);
+                let c_end = display_col(&buf.rope, line_idx, m.end_col, tab_width);
+                (c_start, c_end, active_match_idx == Some(mi))
+            })
+            .collect();
+
+        let hl_spans = highlighted.get(row).cloned().unwrap_or_default();
+        let clipped = if visual_cells.is_some() || !line_matches.is_empty() {
+            slice_and_overlay_spans(
+                &hl_spans,
+                scroll_x,
+                text_cols,
+                visual_cells,
+                &line_matches,
+                is_cur_line && focused,
+                &theme,
+            )
+        } else {
+            let base = slice_spans_horizontal(&hl_spans, scroll_x, text_cols);
+            if is_cur_line && focused {
+                let mut used_w = 0usize;
+                let mut tinted = Vec::with_capacity(base.len() + 1);
+                for mut s in base {
+                    used_w += s.content.width();
+                    s.style = s.style.bg(theme.selected_bg);
+                    tinted.push(s);
+                }
+                if used_w < text_cols {
+                    tinted.push(Span::styled(
+                        " ".repeat(text_cols - used_w),
+                        Style::default().bg(theme.selected_bg),
+                    ));
+                }
+                tinted
+            } else {
+                base
+            }
+        };
+        row_spans.extend(clipped);
+
+        rendered_lines.push(Line::from(row_spans));
+    }
+
+    frame.render_widget(Paragraph::new(rendered_lines), body_area);
+
+    // Position the real terminal cursor on the active buffer cell when focused.
+    if focused
+        && matches!(app.mode, InputMode::Normal)
+        && !is_prompt_mode
+        && cursor_line >= start_line
+        && cursor_line < start_line + viewport_rows
+    {
+        let cell_col = display_col(&buf.rope, cursor_line, buf.cursor.col, tab_width);
+        if cell_col >= scroll_x && cell_col < scroll_x + text_cols.max(1) {
+            let cx = body_area
+                .x
+                .saturating_add(gutter_w)
+                .saturating_add((cell_col - scroll_x) as u16);
+            let cy = body_area
+                .y
+                .saturating_add((cursor_line - start_line) as u16);
+            frame.set_cursor_position(Position::new(cx, cy));
+        }
+    }
+}
+
+/// Slices a line of styled spans horizontally starting at display cell `skip_cells`
+/// for at most `max_cells` display cells.
+fn slice_spans_horizontal(
+    spans: &[Span<'static>],
+    skip_cells: usize,
+    max_cells: usize,
+) -> Vec<Span<'static>> {
+    if max_cells == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur_cell = 0usize;
+    let mut emitted = 0usize;
+
+    for span in spans {
+        if emitted >= max_cells {
+            break;
+        }
+        let mut piece = String::new();
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(1);
+            if cur_cell + w <= skip_cells {
+                cur_cell += w;
+                continue;
+            }
+            if cur_cell < skip_cells {
+                let vis = (cur_cell + w) - skip_cells;
+                if emitted + vis > max_cells {
+                    break;
+                }
+                for _ in 0..vis {
+                    piece.push(' ');
+                }
+                emitted += vis;
+                cur_cell += w;
+                continue;
+            }
+            if emitted + w > max_cells {
+                break;
+            }
+            piece.push(ch);
+            emitted += w;
+            cur_cell += w;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, span.style));
+        }
+    }
+    out
+}
+
+/// Slices `spans` horizontally and overlays Visual selection and search match styles.
+fn slice_and_overlay_spans(
+    spans: &[Span<'static>],
+    skip_cells: usize,
+    max_cells: usize,
+    visual_cells: Option<(usize, usize)>,
+    line_matches: &[(usize, usize, bool)],
+    cur_line_tint: bool,
+    theme: &ThemeConfig,
+) -> Vec<Span<'static>> {
+    if max_cells == 0 {
+        return Vec::new();
+    }
+
+    let style_for_cell = |abs_cell: usize, base: Style| -> Style {
+        if let Some((vs, ve)) = visual_cells
+            && abs_cell >= vs
+            && abs_cell < ve
+        {
+            return Style::default().fg(Color::Black).bg(theme.accent);
+        }
+        for &(ms, me, is_active) in line_matches {
+            if abs_cell >= ms && abs_cell < me {
+                return if is_active {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(theme.warning)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(theme.warning)
+                        .bg(theme.selected_bg)
+                        .add_modifier(Modifier::UNDERLINED)
+                };
+            }
+        }
+        if cur_line_tint {
+            base.bg(theme.selected_bg)
+        } else {
+            base
+        }
+    };
+
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut run_text = String::new();
+    let mut run_style: Option<Style> = None;
+
+    let mut push_ch = |ch: char, st: Style| {
+        if run_style == Some(st) {
+            run_text.push(ch);
+        } else {
+            if !run_text.is_empty()
+                && let Some(prev) = run_style
+            {
+                out.push(Span::styled(std::mem::take(&mut run_text), prev));
+            }
+            run_style = Some(st);
+            run_text.push(ch);
+        }
+    };
+
+    let mut cur_cell = 0usize;
+    let mut emitted = 0usize;
+
+    for span in spans {
+        if emitted >= max_cells {
+            break;
+        }
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(1);
+            if cur_cell + w <= skip_cells {
+                cur_cell += w;
+                continue;
+            }
+            if cur_cell < skip_cells {
+                let vis = (cur_cell + w) - skip_cells;
+                if emitted + vis > max_cells {
+                    break;
+                }
+                for offset in 0..vis {
+                    let st = style_for_cell(skip_cells + offset, span.style);
+                    push_ch(' ', st);
+                }
+                emitted += vis;
+                cur_cell += w;
+                continue;
+            }
+            if emitted + w > max_cells {
+                break;
+            }
+            let st = style_for_cell(cur_cell, span.style);
+            push_ch(ch, st);
+            emitted += w;
+            cur_cell += w;
+        }
+    }
+
+    // Pad trailing cells on empty/short lines if linewise visual or cur_line_tint covers them.
+    let trailing_visual = visual_cells.is_some_and(|(vs, ve)| ve > skip_cells + emitted && vs < skip_cells + max_cells);
+    if trailing_visual || cur_line_tint {
+        let target = if trailing_visual {
+            match visual_cells {
+                Some((_, usize::MAX)) => max_cells,
+                Some((_, ve)) => ve.saturating_sub(skip_cells).min(max_cells),
+                None => emitted,
+            }
+        } else {
+            max_cells
+        };
+        while emitted < target {
+            let abs_cell = skip_cells + emitted;
+            let st = style_for_cell(abs_cell, Style::default());
+            push_ch(' ', st);
+            emitted += 1;
+        }
+    }
+
+    if !run_text.is_empty()
+        && let Some(st) = run_style
+    {
+        out.push(Span::styled(run_text, st));
+    }
+    out
 }
 
 fn render_parent_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize) {
@@ -260,8 +946,10 @@ fn render_parent_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: us
         &app.config.theme,
         pane_idx,
         area.width,
+        false,
     );
     let inner = block.inner(area);
+    app.parent_inner_area = inner;
     let inner_width = inner.width as usize;
 
     if app.parent_entries.is_empty() {
@@ -336,6 +1024,7 @@ fn render_configured_bar(
         .unwrap_or(app.config.theme.fg);
     let base_style = Style::default().bg(bar_bg).fg(bar_fg);
 
+    let active_buf = app.editor.active_buffer();
     let ctx = BarContext {
         cwd: &app.cwd,
         cwd_short: app.display_cwd(),
@@ -359,6 +1048,16 @@ fn render_configured_bar(
         status_is_error: app.status.as_ref().is_some_and(|s| s.is_error),
         selected: app.selected_entry(),
         theme: &app.config.theme,
+        workspace: app.workspace.lua_name(),
+        editor_mode: (app.workspace == WorkspaceMode::Project
+            && app.main_pane == MainPaneKind::Editor)
+            .then(|| app.editor.mode.lua_name()),
+        active_buffer_name: active_buf.map(|b| b.display_name()),
+        active_buffer_dirty: active_buf.is_some_and(|b| b.dirty),
+        active_buffer_line: active_buf.map(|b| b.cursor.line + 1),
+        active_buffer_col: active_buf.map(|b| b.cursor.col + 1),
+        active_buffer_lines: active_buf.map(|b| b.line_count()),
+        active_buffer_syntax: active_buf.map(|b| b.syntax_name()),
     };
 
     let left_spans = resolve_bar_slot(
@@ -857,8 +1556,16 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(header, area);
 }
 
-fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize) {
-    let title = if app.filter.is_some() {
+fn render_file_list(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    pane_idx: usize,
+    focused: bool,
+) {
+    let title = if app.workspace == WorkspaceMode::Project {
+        app.sidebar_project_title()
+    } else if app.filter.is_some() {
         format!(" Files ({}/{}) ", app.entries.len(), app.all_entries.len())
     } else {
         format!(" Files ({}) ", app.entries.len())
@@ -869,9 +1576,12 @@ fn render_file_list(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usiz
         &app.config.theme,
         pane_idx,
         area.width,
+        focused,
     );
 
-    let inner_width = block.inner(area).width as usize;
+    let inner = block.inner(area);
+    app.list_inner_area = inner;
+    let inner_width = inner.width as usize;
 
     if app.entries.is_empty() {
         let msg = if app.remote_loading {
@@ -1042,7 +1752,13 @@ fn render_live_video_frame(frame: &mut Frame, live: &VideoFrameContent, area: Re
     }
 }
 
-fn render_preview(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize) {
+fn render_preview(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    pane_idx: usize,
+    focused: bool,
+) {
     let selected_name = app
         .selected_entry()
         .map(|e| e.name.clone())
@@ -1089,6 +1805,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App, pane_idx: usize)
         &app.config.theme,
         pane_idx,
         area.width,
+        focused,
     );
 
     let inner = block.inner(area);
@@ -1431,7 +2148,77 @@ fn render_filter_bar(
     frame.render_widget(bar, area);
 }
 
+fn render_command_bar(frame: &mut Frame, area: Rect, prompt: &PromptState, theme: &ThemeConfig) {
+    let (before, after) = prompt.split_at_cursor();
+    let right = "[Enter] Run  [Esc] Cancel ";
+    let left_width = 2 + before.width() + 1 + after.width();
+    let pad = (area.width as usize).saturating_sub(left_width + right.width());
+
+    let line = Line::from(vec![
+        Span::styled(
+            " :",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("▏", Style::default().fg(theme.accent)),
+        Span::styled(after.to_string(), Style::default().fg(theme.fg)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right, Style::default().fg(theme.muted)),
+    ]);
+
+    let bar = Paragraph::new(line).style(Style::default().bg(theme.header_bg));
+    frame.render_widget(bar, area);
+}
+
+fn render_search_bar(
+    frame: &mut Frame,
+    area: Rect,
+    prompt: &PromptState,
+    forward: bool,
+    active_idx: Option<usize>,
+    total_matches: usize,
+    theme: &ThemeConfig,
+) {
+    let (before, after) = prompt.split_at_cursor();
+    let prefix = if forward { " /" } else { " ?" };
+    let count_label = if prompt.as_str().is_empty() {
+        String::new()
+    } else if total_matches == 0 {
+        "[0 matches]  ".to_string()
+    } else if let Some(idx) = active_idx {
+        format!("[{}/{}]  ", idx + 1, total_matches)
+    } else {
+        format!("[{total_matches} matches]  ")
+    };
+    let right = format!("{count_label}[Enter] Search  [Esc] Cancel ");
+    let left_width = 2 + before.width() + 1 + after.width();
+    let pad = (area.width as usize).saturating_sub(left_width + right.width());
+
+    let line = Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("▏", Style::default().fg(theme.warning)),
+        Span::styled(after.to_string(), Style::default().fg(theme.fg)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right, Style::default().fg(theme.muted)),
+    ]);
+
+    let bar = Paragraph::new(line).style(Style::default().bg(theme.header_bg));
+    frame.render_widget(bar, area);
+}
+
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
+    if app.workspace == WorkspaceMode::Project {
+        render_project_status_bar(frame, area, app);
+        return;
+    }
     let left_span = if app.op_in_progress {
         Span::styled(
             " Working...",
@@ -1479,6 +2266,106 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     ]);
 
     let bar = Paragraph::new(line).style(Style::default().bg(app.config.theme.header_bg));
+    frame.render_widget(bar, area);
+}
+
+fn render_project_status_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = &app.config.theme;
+    let (pill_text, pill_bg) = if app.project_focus == ProjectFocus::Sidebar {
+        (" SIDEBAR ", theme.dir)
+    } else if app.main_pane == MainPaneKind::Preview {
+        (" PREVIEW ", theme.image)
+    } else {
+        match app.editor.mode {
+            EditorMode::Normal => (" NORMAL ", theme.accent),
+            EditorMode::Insert => (" INSERT ", theme.success),
+            EditorMode::Visual { linewise: false, .. } => (" VISUAL ", theme.image),
+            EditorMode::Visual { linewise: true, .. } => (" V-LINE ", theme.image),
+            EditorMode::Command(_) => (" COMMAND ", theme.warning),
+            EditorMode::Search { .. } => (" SEARCH ", theme.warning),
+        }
+    };
+
+    let mut left_spans = vec![Span::styled(
+        pill_text,
+        Style::default()
+            .fg(Color::Black)
+            .bg(pill_bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    if app.op_in_progress {
+        left_spans.push(Span::styled(
+            " Working...",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(ref status) = app.status {
+        let color = if status.is_error {
+            theme.error
+        } else {
+            theme.success
+        };
+        left_spans.push(Span::styled(
+            format!(" {}", status.text),
+            Style::default().fg(color),
+        ));
+    } else if let Some(buf) = app.editor.active_buffer()
+        && app.main_pane == MainPaneKind::Editor
+    {
+        let dirty = if buf.dirty { " [+]" } else { "" };
+        left_spans.push(Span::styled(
+            format!(" {}{}", buf.display_name(), dirty),
+            Style::default().fg(theme.fg),
+        ));
+        left_spans.push(Span::styled(
+            format!("  {}", buf.syntax_name()),
+            Style::default().fg(theme.muted),
+        ));
+    } else if let Some(entry) = app.selected_entry() {
+        left_spans.push(Span::styled(
+            format!(" {}  {}", entry.name, entry.display_size()),
+            Style::default().fg(theme.fg),
+        ));
+    }
+
+    let pending_part = {
+        let p = app.editor.pending_display();
+        if p.is_empty() {
+            String::new()
+        } else {
+            format!("[{p}]  ")
+        }
+    };
+
+    let search_part = if !app.editor.search_matches.is_empty() {
+        match app.editor.active_search_match_index() {
+            Some(i) => format!("[{}/{}]  ", i + 1, app.editor.search_matches.len()),
+            None => format!("[{} matches]  ", app.editor.search_matches.len()),
+        }
+    } else {
+        String::new()
+    };
+
+    let pos_part = if app.main_pane == MainPaneKind::Editor
+        && let Some(buf) = app.editor.active_buffer()
+    {
+        format!("Ln {}, Col {}  ", buf.cursor.line + 1, buf.cursor.col + 1)
+    } else {
+        String::new()
+    };
+
+    let right_text = format!(
+        "{pending_part}{search_part}{pos_part}Tab/Ctrl-w focus  Ctrl-b sidebar  Ctrl-e explorer  :q close "
+    );
+    let left_w = spans_width(&left_spans);
+    let pad = (area.width as usize).saturating_sub(left_w + right_text.width());
+
+    left_spans.push(Span::raw(" ".repeat(pad)));
+    left_spans.push(Span::styled(right_text, Style::default().fg(theme.muted)));
+
+    let bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme.header_bg));
     frame.render_widget(bar, area);
 }
 
@@ -1922,7 +2809,14 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: Border
     let rows = [
         ("j / k / Up / Down", "Move cursor down / up"),
         ("h / l / Left / Right", "Parent directory / enter directory"),
-        ("Enter", "Enter directory or open file"),
+        ("Enter", "Enter dir, open text in Project Editor, or open media"),
+        ("O", "Open selected file in external $EDITOR / opener"),
+        ("Ctrl-e", "Toggle Explorer <-> Project / Edit Mode (sets project root)"),
+        ("Ctrl-w / Tab", "Switch focus between Sidebar and Editor in Project Mode"),
+        ("Ctrl-b", "Toggle Sidebar visibility in Project Mode"),
+        ("gt / gT / Alt-1..9", "Switch open editor tabs (or Alt-Left/Right, click tab)"),
+        ("Editor: d/c/y + obj", "Composable ops: ciw, di\", da(, dt), >>, <<, D, C, J"),
+        ("Editor: v / V  /  /", "Visual char/line select; / ? n N * search; y/p OS clip"),
         ("g / G", "Jump to top / bottom"),
         ("Ctrl-d / Ctrl-u", "Scroll half-page down / up"),
         ("~", "Jump to home directory"),

@@ -32,6 +32,17 @@ fex.preview = {
   video_max_width = 1280,
 }
 
+-- Project / Edit Mode (Ctrl-e to toggle, Enter on text files opens built-in modal editor)
+fex.project = {
+  sidebar = "left",          -- "left" | "right"
+  sidebar_ratio = 25,        -- sidebar width percentage (15..50)
+  show_sidebar = true,       -- toggle in-session with Ctrl-b
+  open_on_enter = true,      -- Enter on text files opens in Project Mode's built-in editor (O opens external $EDITOR)
+  line_numbers = "relative", -- "relative" | "absolute" | "off"
+  tab_width = 4,
+  expand_tabs = true,
+}
+
 -- Remote SSH / SFTP browsing (zero remote install required; uses system OpenSSH)
 fex.ssh = {
   hosts = {},                           -- extra hosts beyond ~/.ssh/config
@@ -135,6 +146,12 @@ end
 fex.on.cd(function(ev)
   -- Uncomment to show directory changes in the status bar:
   -- fex.notify("Entered " .. ev.cwd)
+  local _ = ev
+end)
+
+-- Mode change hook (fires on Explorer <-> Project transitions and editor mode changes).
+-- Outside a multiplexer, `ev.in_multiplexer` is false and nothing happens unless you add logic.
+fex.on.mode_change(function(ev)
   local _ = ev
 end)
 

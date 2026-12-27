@@ -62,30 +62,88 @@ pub enum Action {
     Refresh,
     CalcDirSizes,
     ToggleVideoPlayback,
+    ToggleProjectMode,
+    ToggleSidebar,
+    ToggleFocus,
+    OpenExternal,
+    NextBuffer,
+    PrevBuffer,
+    SelectBuffer(usize),
+    ClickPane { col: u16, row: u16 },
+    MiddleClickPane { col: u16, row: u16 },
+    ScrollEditor(i32),
 }
 
-/// Lines (or entries) one notch of the wheel moves.
-pub const WHEEL_STEP: i32 = 3;
+/// Lines or entries one notch of the wheel moves per pane type.
+pub const LIST_WHEEL_STEP: isize = 1;
+pub const EDITOR_WHEEL_STEP: i32 = 2;
+pub const PREVIEW_WHEEL_STEP: i32 = 3;
 
-/// What a mouse event does: the wheel scrolls the preview when it is over
-/// the preview and moves through the list when it is over the list. Other
-/// mouse events, and the wheel while a modal is open, do nothing.
-pub fn map_mouse_event(ev: MouseEvent, mode: &InputMode, list: Rect, preview: Rect) -> Action {
+/// What a mouse event does: left-click focuses a pane (and positions the editor
+/// cursor when clicking inside the editor); the wheel scrolls whichever pane it
+/// is over. Other mouse events, and events while a modal is open, do nothing.
+pub fn map_mouse_event(
+    ev: MouseEvent,
+    mode: &InputMode,
+    list: Rect,
+    parent: Rect,
+    preview: Rect,
+    editor: Rect,
+) -> Action {
     if !matches!(mode, InputMode::Normal | InputMode::Filter(_)) {
         return Action::None;
     }
-    let step = match ev.kind {
-        MouseEventKind::ScrollDown => WHEEL_STEP,
-        MouseEventKind::ScrollUp => -WHEEL_STEP,
-        _ => return Action::None,
-    };
     let at = Position::new(ev.column, ev.row);
-    if preview.contains(at) {
-        Action::ScrollPreview(step)
-    } else if list.contains(at) {
-        Action::Move(step as isize)
-    } else {
-        Action::None
+    match ev.kind {
+        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            if list.contains(at)
+                || parent.contains(at)
+                || editor.contains(at)
+                || preview.contains(at)
+            {
+                Action::ClickPane {
+                    col: ev.column,
+                    row: ev.row,
+                }
+            } else {
+                Action::None
+            }
+        }
+        MouseEventKind::Down(crossterm::event::MouseButton::Middle) => {
+            if editor.contains(at) {
+                Action::MiddleClickPane {
+                    col: ev.column,
+                    row: ev.row,
+                }
+            } else {
+                Action::None
+            }
+        }
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+            let down = matches!(ev.kind, MouseEventKind::ScrollDown);
+            if editor.contains(at) {
+                Action::ScrollEditor(if down {
+                    EDITOR_WHEEL_STEP
+                } else {
+                    -EDITOR_WHEEL_STEP
+                })
+            } else if preview.contains(at) {
+                Action::ScrollPreview(if down {
+                    PREVIEW_WHEEL_STEP
+                } else {
+                    -PREVIEW_WHEEL_STEP
+                })
+            } else if list.contains(at) {
+                Action::Move(if down {
+                    LIST_WHEEL_STEP
+                } else {
+                    -LIST_WHEEL_STEP
+                })
+            } else {
+                Action::None
+            }
+        }
+        _ => Action::None,
     }
 }
 
@@ -221,6 +279,15 @@ fn map_ssh_key(key: KeyEvent) -> Action {
 }
 
 fn map_normal_key(key: KeyEvent) -> Action {
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return match key.code {
+            KeyCode::Char(d @ '1'..='9') => Action::SelectBuffer((d as u8 - b'1') as usize),
+            KeyCode::Right => Action::NextBuffer,
+            KeyCode::Left => Action::PrevBuffer,
+            _ => Action::None,
+        };
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('d') => Action::Move(15),
@@ -229,6 +296,11 @@ fn map_normal_key(key: KeyEvent) -> Action {
             KeyCode::Char('f') => Action::StartFuzzyFind,
             KeyCode::Char('g') => Action::DragOut,
             KeyCode::Char('y') => Action::CopyFile,
+            KeyCode::Char('e') => Action::ToggleProjectMode,
+            KeyCode::Char('b') => Action::ToggleSidebar,
+            KeyCode::Char('w') => Action::ToggleFocus,
+            KeyCode::PageDown => Action::NextBuffer,
+            KeyCode::PageUp => Action::PrevBuffer,
             _ => Action::None,
         };
     }
@@ -236,12 +308,14 @@ fn map_normal_key(key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Esc => Action::ClearFilter,
+        KeyCode::Tab => Action::ToggleFocus,
         KeyCode::Char('j') | KeyCode::Down => Action::Move(1),
         KeyCode::Char('k') | KeyCode::Up => Action::Move(-1),
         KeyCode::Char('g') | KeyCode::Home => Action::JumpTop,
         KeyCode::Char('G') | KeyCode::End => Action::JumpBottom,
         KeyCode::Char('l') | KeyCode::Right => Action::EnterDir,
         KeyCode::Enter => Action::Open,
+        KeyCode::Char('O') => Action::OpenExternal,
         KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => Action::GoParent,
         KeyCode::Char('~') => Action::GoHome,
         KeyCode::Char('.') => Action::ToggleHidden,
@@ -287,34 +361,66 @@ mod tests {
         // The list on the left, the preview on the right (as 80 columns at 45%).
         let list = Rect::new(0, 1, 36, 20);
         let preview = Rect::new(36, 1, 44, 20);
-        let at = |kind, x, y| map_mouse_event(wheel(kind, x, y), &InputMode::Normal, list, preview);
+        let empty = Rect::default();
+        let at = |kind, x, y| {
+            map_mouse_event(
+                wheel(kind, x, y),
+                &InputMode::Normal,
+                list,
+                empty,
+                preview,
+                empty,
+            )
+        };
 
         assert_eq!(
             at(MouseEventKind::ScrollDown, 50, 5),
-            Action::ScrollPreview(WHEEL_STEP)
+            Action::ScrollPreview(PREVIEW_WHEEL_STEP)
         );
         assert_eq!(
             at(MouseEventKind::ScrollUp, 79, 20),
-            Action::ScrollPreview(-WHEEL_STEP)
+            Action::ScrollPreview(-PREVIEW_WHEEL_STEP)
         );
         assert_eq!(
             at(MouseEventKind::ScrollDown, 10, 5),
-            Action::Move(WHEEL_STEP as isize)
+            Action::Move(LIST_WHEEL_STEP)
         );
         assert_eq!(
             at(MouseEventKind::ScrollUp, 35, 5),
-            Action::Move(-WHEEL_STEP as isize)
+            Action::Move(-LIST_WHEEL_STEP)
         );
-        // The header and status bar, and anything but the wheel, do nothing.
+        // The header and status bar do nothing on scroll.
         assert_eq!(at(MouseEventKind::ScrollDown, 50, 0), Action::None);
         assert_eq!(at(MouseEventKind::ScrollDown, 50, 21), Action::None);
+        // Left-clicking inside a pane emits ClickPane; outside does nothing.
         assert_eq!(
             at(
                 MouseEventKind::Down(crossterm::event::MouseButton::Left),
                 50,
                 5
             ),
+            Action::ClickPane { col: 50, row: 5 }
+        );
+        assert_eq!(
+            at(
+                MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                50,
+                0
+            ),
             Action::None
+        );
+        // Scrolling over the editor pane emits ScrollEditor.
+        let editor = Rect::new(20, 1, 60, 20);
+        assert_eq!(
+            map_mouse_event(
+                wheel(MouseEventKind::ScrollDown, 40, 5),
+                &InputMode::Normal,
+                Rect::new(0, 1, 20, 20),
+                empty,
+                empty,
+                editor
+            ),
+            Action::ScrollEditor(EDITOR_WHEEL_STEP)
         );
         // A dialog open on top keeps the wheel from reaching what is beneath.
         assert_eq!(
@@ -322,7 +428,9 @@ mod tests {
                 wheel(MouseEventKind::ScrollDown, 50, 5),
                 &InputMode::Help,
                 list,
-                preview
+                empty,
+                preview,
+                empty
             ),
             Action::None
         );

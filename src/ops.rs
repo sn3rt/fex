@@ -370,6 +370,38 @@ pub fn osc52_clipboard_sequence(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
+pub fn paste_from_system_clipboard() -> Option<String> {
+    let mut candidates: Vec<(&'static str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && executable_on_path("wl-paste") {
+        candidates.push(("wl-paste", &["--no-newline"]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if executable_on_path("xclip") {
+            candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+        }
+        if executable_on_path("xsel") {
+            candidates.push(("xsel", &["--clipboard", "--output"]));
+        }
+    }
+    if cfg!(target_os = "macos") && executable_on_path("pbpaste") {
+        candidates.push(("pbpaste", &[]));
+    }
+
+    for (cmd, args) in candidates {
+        if let Ok(output) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && output.status.success()
+            && let Ok(text) = String::from_utf8(output.stdout)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
 pub(crate) fn encode_image_as_png(path: &Path) -> Result<Vec<u8>> {
     if path
         .extension()

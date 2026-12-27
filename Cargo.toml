@@ -23,6 +23,7 @@ noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = 
 nucleo-matcher = "0.3"
 ratatui = "0.30"
 ratatui-image = { version = "12", default-features = false, features = ["crossterm", "image-defaults"] }
+ropey = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
@@ -34,3 +35,6 @@ unicode-width = "0.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.dev.package."*"]
+opt-level = 2

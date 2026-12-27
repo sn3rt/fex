@@ -11,11 +11,12 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::config::{
     BarConfig, BarItem, BarSlot, BarSlotId, CliOverrides, Config, DragCommand, IconConfig,
-    ListConfig, PreviewConfig, SshConfig, StyledSegment, ThemeConfig, TitleAlignment, UiConfig,
-    color_to_lua_string, default_config_root, executable_on_path, parse_bar_position,
-    parse_bar_widget, parse_border_style, parse_color, parse_dir_size_mode, parse_drop_action,
-    parse_list_column, parse_pane_kind, parse_sort_mode, parse_ssh_edit_mode,
-    parse_theme_color_ref, parse_title_alignment,
+    ListConfig, PreviewConfig, ProjectConfig, SshConfig, StyledSegment, ThemeConfig,
+    TitleAlignment, UiConfig, color_to_lua_string, default_config_root, executable_on_path,
+    parse_bar_position, parse_bar_widget, parse_border_style, parse_color, parse_dir_size_mode,
+    parse_drop_action, parse_line_number_mode, parse_list_column, parse_pane_kind,
+    parse_sidebar_side, parse_sort_mode, parse_ssh_edit_mode, parse_theme_color_ref,
+    parse_title_alignment,
 };
 use crate::fs_entry::{FileEntry, FileKind, format_permissions, format_time};
 use crate::input::Action;
@@ -66,6 +67,14 @@ pub struct BarContext<'a> {
     pub status_is_error: bool,
     pub selected: Option<&'a FileEntry>,
     pub theme: &'a ThemeConfig,
+    pub workspace: &'a str,
+    pub editor_mode: Option<&'a str>,
+    pub active_buffer_name: Option<String>,
+    pub active_buffer_dirty: bool,
+    pub active_buffer_line: Option<usize>,
+    pub active_buffer_col: Option<usize>,
+    pub active_buffer_lines: Option<usize>,
+    pub active_buffer_syntax: Option<&'a str>,
 }
 
 /// Evaluates user-defined Lua bar functions (`fex.header.*` / `fex.status.*`)
@@ -222,7 +231,7 @@ impl LuaRuntime {
         let on = self.lua.create_table()?;
         let handlers = self.lua.create_table()?;
 
-        for event_name in ["cd", "select", "open", "key"] {
+        for event_name in ["cd", "select", "open", "key", "mode_change"] {
             let list = self.lua.create_table()?;
             handlers.set(event_name, list.clone())?;
 
@@ -245,6 +254,7 @@ impl LuaRuntime {
         fex.set("header", self.lua.create_table()?)?;
         fex.set("status", self.lua.create_table()?)?;
         fex.set("ssh", self.lua.create_table()?)?;
+        fex.set("project", self.lua.create_table()?)?;
 
         // Host commands that Lua callbacks can invoke to drive fex.
         let cmds_cd = Rc::clone(&self.pending_commands);
@@ -536,6 +546,9 @@ impl LuaRuntime {
         if let Value::Table(ssh_tbl) = fex.get::<Value>("ssh")? {
             read_ssh_config(&ssh_tbl, &mut config.ssh, &mut self.startup_warnings)?;
         }
+        if let Value::Table(project_tbl) = fex.get::<Value>("project")? {
+            read_project_config(&project_tbl, &mut config.project, &mut self.startup_warnings)?;
+        }
 
         Ok(())
     }
@@ -584,6 +597,48 @@ impl LuaRuntime {
         for (idx, func) in handlers.into_iter().enumerate() {
             if let Err(err) = func.call::<Value>(ev.clone()) {
                 errors.push(format!("on.select #{}: {err}", idx + 1));
+            }
+        }
+        errors
+    }
+
+    pub fn dispatch_mode_change(
+        &self,
+        workspace: &str,
+        prev_workspace: &str,
+        editor_mode: Option<&str>,
+        cwd: &Path,
+        project_root: Option<&Path>,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        let Ok(handlers) = self.event_handlers("mode_change") else {
+            return errors;
+        };
+        if handlers.is_empty() {
+            return errors;
+        }
+
+        let Ok(ev) = self.lua.create_table() else {
+            return errors;
+        };
+        let _ = ev.set("workspace", workspace);
+        let _ = ev.set("prev_workspace", prev_workspace);
+        if let Some(em) = editor_mode {
+            let _ = ev.set("editor_mode", em);
+        }
+        let _ = ev.set("cwd", cwd.to_string_lossy().into_owned());
+        if let Some(root) = project_root {
+            let _ = ev.set("project_root", root.to_string_lossy().into_owned());
+        }
+        let mux = detect_multiplexer();
+        let _ = ev.set("in_multiplexer", mux.is_some());
+        if let Some(mux_name) = mux {
+            let _ = ev.set("multiplexer", mux_name);
+        }
+
+        for (idx, func) in handlers.into_iter().enumerate() {
+            if let Err(err) = func.call::<Value>(ev.clone()) {
+                errors.push(format!("on.mode_change #{}: {err}", idx + 1));
             }
         }
         errors
@@ -955,6 +1010,70 @@ fn read_ssh_config(tbl: &Table, ssh: &mut SshConfig, warnings: &mut Vec<String>)
         ssh.control_persist = (n as u64).min(3600);
     }
     Ok(())
+}
+
+fn read_project_config(
+    tbl: &Table,
+    project: &mut ProjectConfig,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if let Value::String(s) = tbl.get::<Value>("sidebar")? {
+        let raw = s.to_str()?;
+        if let Some(side) = parse_sidebar_side(&raw) {
+            project.sidebar = side;
+        } else {
+            warnings.push(format!("unknown fex.project.sidebar value '{raw}'"));
+        }
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("sidebar_ratio")?
+        && n > 0
+    {
+        project.sidebar_ratio = (n as u16).clamp(15, 50);
+    }
+    if let Value::Boolean(b) = tbl.get::<Value>("show_sidebar")? {
+        project.show_sidebar = b;
+    }
+    if let Value::Boolean(b) = tbl.get::<Value>("open_on_enter")? {
+        project.open_on_enter = b;
+    }
+    match tbl.get::<Value>("line_numbers")? {
+        Value::Boolean(true) => project.line_numbers = crate::config::LineNumberMode::Absolute,
+        Value::Boolean(false) => project.line_numbers = crate::config::LineNumberMode::Off,
+        Value::String(s) => {
+            let raw = s.to_str()?;
+            if let Some(mode) = parse_line_number_mode(&raw) {
+                project.line_numbers = mode;
+            } else {
+                warnings.push(format!("unknown fex.project.line_numbers value '{raw}'"));
+            }
+        }
+        _ => {}
+    }
+    if let Value::Integer(n) = tbl.get::<Value>("tab_width")?
+        && n > 0
+    {
+        project.tab_width = (n as usize).clamp(1, 16);
+    }
+    if let Value::Boolean(b) = tbl.get::<Value>("expand_tabs")? {
+        project.expand_tabs = b;
+    }
+    Ok(())
+}
+
+fn detect_multiplexer() -> Option<&'static str> {
+    if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+        Some("tmux")
+    } else if std::env::var_os("ZELLIJ").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ZELLIJ_SESSION_NAME").is_some_and(|v| !v.is_empty())
+    {
+        Some("zellij")
+    } else if std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty()) {
+        Some("kitty")
+    } else if std::env::var_os("WEZTERM_PANE").is_some_and(|v| !v.is_empty()) {
+        Some("wezterm")
+    } else {
+        None
+    }
 }
 
 fn read_ui_config(tbl: &Table, ui: &mut UiConfig, warnings: &mut Vec<String>) -> Result<()> {
@@ -1421,6 +1540,28 @@ fn build_bar_context_table(lua: &Lua, ctx: &BarContext<'_>) -> mlua::Result<Tabl
     theme_tbl.set("success", color_to_lua_string(ctx.theme.success))?;
     theme_tbl.set("warning", color_to_lua_string(ctx.theme.warning))?;
     tbl.set("theme", theme_tbl)?;
+    tbl.set("workspace", ctx.workspace)?;
+    if let Some(em) = ctx.editor_mode {
+        tbl.set("editor_mode", em)?;
+    }
+    if let Some(ref buf_name) = ctx.active_buffer_name {
+        let buf_tbl = lua.create_table()?;
+        buf_tbl.set("name", buf_name.as_str())?;
+        buf_tbl.set("dirty", ctx.active_buffer_dirty)?;
+        if let Some(line) = ctx.active_buffer_line {
+            buf_tbl.set("line", line)?;
+        }
+        if let Some(col) = ctx.active_buffer_col {
+            buf_tbl.set("col", col)?;
+        }
+        if let Some(lines) = ctx.active_buffer_lines {
+            buf_tbl.set("lines", lines)?;
+        }
+        if let Some(syntax) = ctx.active_buffer_syntax {
+            buf_tbl.set("syntax", syntax)?;
+        }
+        tbl.set("buffer", buf_tbl)?;
+    }
 
     Ok(tbl)
 }
@@ -1740,6 +1881,12 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "ssh" | "ssh_connect" => Some(Action::StartSshConnect),
         "ssh_disconnect" => Some(Action::SshDisconnect),
         "toggle_video_playback" | "video_pause" => Some(Action::ToggleVideoPlayback),
+        "toggle_project_mode" | "project_mode" | "edit_mode" => Some(Action::ToggleProjectMode),
+        "toggle_sidebar" => Some(Action::ToggleSidebar),
+        "toggle_focus" | "focus_other" => Some(Action::ToggleFocus),
+        "open_external" => Some(Action::OpenExternal),
+        "next_buffer" | "next_tab" => Some(Action::NextBuffer),
+        "prev_buffer" | "prev_tab" => Some(Action::PrevBuffer),
         _ => None,
     }
 }
@@ -2244,6 +2391,14 @@ end
             status_is_error: false,
             selected: None,
             theme: &cfg.theme,
+            workspace: "explorer",
+            editor_mode: None,
+            active_buffer_name: None,
+            active_buffer_dirty: false,
+            active_buffer_line: None,
+            active_buffer_col: None,
+            active_buffer_lines: None,
+            active_buffer_syntax: None,
         };
         let segs = bar_eval.eval_slot(BarSlotId::StatusRight, &ctx).unwrap();
         assert_eq!(segs.len(), 2);
@@ -2330,9 +2485,113 @@ end
             status_is_error: false,
             selected: None,
             theme: &cfg.theme,
+            workspace: "explorer",
+            editor_mode: None,
+            active_buffer_name: None,
+            active_buffer_dirty: false,
+            active_buffer_line: None,
+            active_buffer_col: None,
+            active_buffer_lines: None,
+            active_buffer_syntax: None,
         };
         let segs = eval.eval_slot(BarSlotId::StatusLeft, &ctx).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "SSH:prod");
+    }
+
+    #[test]
+    fn parses_project_config_and_dispatches_mode_change() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r##"
+local fex = require("fex")
+fex.project = {
+  sidebar = "right",
+  sidebar_ratio = 30,
+  show_sidebar = false,
+  open_on_enter = false,
+  line_numbers = "absolute",
+  tab_width = 2,
+  expand_tabs = false,
+}
+fex.on.mode_change(function(ev)
+  fex.notify(ev.prev_workspace .. "->" .. ev.workspace .. ":" .. (ev.editor_mode or "none"))
+end)
+fex.status.left = function(ctx)
+  if ctx.workspace == "project" and ctx.buffer then
+    return { { text = ctx.editor_mode .. ":" .. ctx.buffer.name .. ":" .. tostring(ctx.buffer.line) } }
+  end
+  return { { text = ctx.workspace } }
+end
+"##,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
+        assert_eq!(cfg.project.sidebar, crate::config::SidebarSide::Right);
+        assert_eq!(cfg.project.sidebar_ratio, 30);
+        assert!(!cfg.project.show_sidebar);
+        assert!(!cfg.project.open_on_enter);
+        assert_eq!(
+            cfg.project.line_numbers,
+            crate::config::LineNumberMode::Absolute
+        );
+        assert_eq!(cfg.project.tab_width, 2);
+        assert!(!cfg.project.expand_tabs);
+
+        let errs = rt.dispatch_mode_change(
+            "project",
+            "explorer",
+            Some("normal"),
+            dir.path(),
+            Some(dir.path()),
+        );
+        assert!(errs.is_empty());
+        let cmds = rt.drain_commands();
+        assert!(matches!(
+            cmds.as_slice(),
+            [LuaHostCommand::Notify(msg)] if msg == "explorer->project:normal"
+        ));
+
+        let eval = rt.bar_evaluator();
+        let ctx = BarContext {
+            cwd: dir.path(),
+            cwd_short: "demo".to_string(),
+            remote_host: None,
+            remote_target: None,
+            filter: None,
+            show_hidden: false,
+            sort_label: "name",
+            count: 1,
+            total_count: 1,
+            index: Some(0),
+            marked_count: 0,
+            busy: false,
+            clipboard_mode: None,
+            clipboard_count: 0,
+            status_text: None,
+            status_is_error: false,
+            selected: None,
+            theme: &cfg.theme,
+            workspace: "project",
+            editor_mode: Some("insert"),
+            active_buffer_name: Some("main.rs".to_string()),
+            active_buffer_dirty: true,
+            active_buffer_line: Some(42),
+            active_buffer_col: Some(7),
+            active_buffer_lines: Some(100),
+            active_buffer_syntax: Some("Rust"),
+        };
+        let segs = eval.eval_slot(BarSlotId::StatusLeft, &ctx).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "insert:main.rs:42");
     }
 }

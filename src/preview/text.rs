@@ -14,17 +14,34 @@ use crate::config::PreviewConfig;
 
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
-struct SyntaxResources {
-    syntax_set: SyntaxSet,
-    theme_set: ThemeSet,
+pub(crate) struct SyntaxResources {
+    pub(crate) syntax_set: SyntaxSet,
+    pub(crate) theme_set: ThemeSet,
 }
 
-fn syntax_resources() -> &'static SyntaxResources {
+pub(crate) fn syntax_resources() -> &'static SyntaxResources {
     static RES: OnceLock<SyntaxResources> = OnceLock::new();
     RES.get_or_init(|| SyntaxResources {
         syntax_set: SyntaxSet::load_defaults_newlines(),
         theme_set: ThemeSet::load_defaults(),
     })
+}
+
+pub(crate) fn find_syntax_for_file<'a>(
+    res: &'a SyntaxResources,
+    path: Option<&Path>,
+    first_line: Option<&str>,
+) -> &'a syntect::parsing::SyntaxReference {
+    path.and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .and_then(|ext| res.syntax_set.find_syntax_by_extension(ext))
+        .or_else(|| {
+            path.and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|name| res.syntax_set.find_syntax_by_token(name))
+        })
+        .or_else(|| first_line.and_then(|first| res.syntax_set.find_syntax_by_first_line(first)))
+        .unwrap_or_else(|| res.syntax_set.find_syntax_plain_text())
 }
 
 #[derive(Debug, Clone)]
@@ -91,22 +108,7 @@ pub fn load_text_preview_from_bytes(
     };
 
     let res = syntax_resources();
-    let syntax = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .and_then(|ext| res.syntax_set.find_syntax_by_extension(ext))
-        .or_else(|| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|name| res.syntax_set.find_syntax_by_token(name))
-        })
-        .or_else(|| {
-            content
-                .lines()
-                .next()
-                .and_then(|first| res.syntax_set.find_syntax_by_first_line(first))
-        })
-        .unwrap_or_else(|| res.syntax_set.find_syntax_plain_text());
+    let syntax = find_syntax_for_file(res, Some(path), content.lines().next());
 
     let theme = res
         .theme_set

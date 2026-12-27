@@ -3,6 +3,7 @@ mod config;
 mod dir_size;
 mod drag_window;
 mod drop;
+mod editor;
 mod fs_entry;
 mod input;
 mod ops;
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     KeyEventKind,
@@ -38,8 +40,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::app::{
-    App, FuzzyState, InputMode, PromptKind, RemoteDirResult, SshPickerEntry, SshPickerState,
-    TaskResult,
+    App, FuzzyState, InputMode, MainPaneKind, ProjectFocus, PromptKind, RemoteDirResult,
+    SshPickerEntry, SshPickerState, TaskResult, WorkspaceMode,
 };
 use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
 use crate::config::{
@@ -47,6 +49,7 @@ use crate::config::{
     resolve_default_editor, resolve_default_opener,
 };
 use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue, spawn_dir_size_worker};
+use crate::editor::{EditorAction, EditorMode, RemoteBufferTarget};
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event, map_mouse_event};
 use crate::ops::{Clipboard, ClipboardOrigin};
@@ -117,6 +120,7 @@ fn install_panic_hook() {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            SetCursorStyle::DefaultUserShape,
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
@@ -141,6 +145,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
+        SetCursorStyle::DefaultUserShape,
         DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
@@ -364,6 +369,7 @@ enum RemoteFileReady {
         remote_path: PathBuf,
         local_path: PathBuf,
         entry: FileEntry,
+        force_external: bool,
     },
     DragLocal(Vec<PathBuf>),
     CopyLocal(Vec<PathBuf>),
@@ -491,8 +497,25 @@ async fn run_app(
     let mut had_live_video = false;
     let mut bar_eval = lua.bar_evaluator();
     let mut last_bar_error: Option<String> = None;
+    let mut last_cursor_style: Option<SetCursorStyle> = None;
 
     loop {
+        let desired_cursor_style = if app.is_editor_focused() && !app.is_editor_prompt_active() {
+            match app.editor.mode {
+                EditorMode::Insert => SetCursorStyle::SteadyBar,
+                EditorMode::Normal
+                | EditorMode::Visual { .. }
+                | EditorMode::Command(_)
+                | EditorMode::Search { .. } => SetCursorStyle::SteadyBlock,
+            }
+        } else {
+            SetCursorStyle::DefaultUserShape
+        };
+        if last_cursor_style != Some(desired_cursor_style) {
+            let _ = execute!(terminal.backend_mut(), desired_cursor_style);
+            last_cursor_style = Some(desired_cursor_style);
+        }
+
         let has_live_video = app.video_frame.is_some();
         // Wrap every render in DEC Mode 2026 Synchronized Output so terminals (Kitty, forn,
         // Ghostty, Foot, WezTerm) paint each frame atomically with zero mid-frame tearing
@@ -552,18 +575,33 @@ async fn run_app(
 
         tokio::select! {
             maybe_event = input.rx.recv() => {
-                let Some(event) = maybe_event else {
+                let Some(first_event) = maybe_event else {
                     break;
                 };
-                match event {
-                    Event::Key(key) => {
-                        if key.kind == KeyEventKind::Release {
-                            continue;
-                        }
-                        app.clear_status();
+                // Coalesce burst input events (e.g. rapid scroll wheel or key repeat)
+                // into one render tick so the UI never lags behind queued events.
+                let mut batch = vec![first_event];
+                while batch.len() < 32 {
+                    match input.rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                for event in batch {
+                    match event {
+                        Event::Key(key) => {
+                            if key.kind == KeyEventKind::Release {
+                                continue;
+                            }
+                            app.clear_status();
 
-                        let suspend: Option<SuspendAction> =
-                            if matches!(app.mode, InputMode::Normal) {
+                            let prev_workspace = app.workspace;
+                            let prev_ed_mode = app.editor.mode.lua_name();
+
+                            let suspend: Option<SuspendAction> = if app.is_editor_focused() {
+                                let ed_action = app.editor.handle_key(key, &app.config.project);
+                                handle_editor_action(&mut app, ed_action, &channels)
+                            } else if matches!(app.mode, InputMode::Normal) {
                                 let (hook_outcome, errs) =
                                     lua.dispatch_key(key, &app.cwd, app.selected_entry());
                                 report_lua_errors(&mut app, &errs);
@@ -586,38 +624,106 @@ async fn run_app(
                                 handle_action(&mut app, &lua, action, &channels)
                             };
 
-                        if !app.is_remote() {
-                            watcher.watch(&app.cwd);
-                        }
+                            let now_ed_mode = app.editor.mode.lua_name();
+                            if app.workspace != prev_workspace
+                                || (app.workspace == WorkspaceMode::Project
+                                    && now_ed_mode != prev_ed_mode)
+                            {
+                                let errs = lua.dispatch_mode_change(
+                                    app.workspace.lua_name(),
+                                    prev_workspace.lua_name(),
+                                    (app.workspace == WorkspaceMode::Project)
+                                        .then_some(now_ed_mode),
+                                    &app.cwd,
+                                    app.project_root.as_deref(),
+                                );
+                                report_lua_errors(&mut app, &errs);
+                                let _ = apply_lua_commands(&mut app, &lua, &channels);
+                            }
 
-                        if let Some(action) = suspend {
-                            execute_suspend_flow(
-                                terminal,
-                                &mut app,
-                                action,
-                                &mut input,
-                                &channels,
-                                &mut watch_deadline,
-                            )
-                            .await;
+                            if !app.is_remote() {
+                                watcher.watch(&app.cwd);
+                            }
+
+                            if let Some(action) = suspend {
+                                execute_suspend_flow(
+                                    terminal,
+                                    &mut app,
+                                    action,
+                                    &mut input,
+                                    &channels,
+                                    &mut watch_deadline,
+                                )
+                                .await;
+                                break;
+                            }
+                            if app.should_quit {
+                                break;
+                            }
                         }
-                    }
-                    Event::Paste(text) => {
-                        app.clear_status();
-                        handle_paste_event(&mut app, &text, &channels);
-                        if !app.is_remote() {
-                            watcher.watch(&app.cwd);
+                        Event::Paste(text) => {
+                            app.clear_status();
+                            if app.is_editor_focused() {
+                                app.editor.handle_paste(&text, &app.config.project);
+                            } else {
+                                handle_paste_event(&mut app, &text, &channels);
+                            }
+                            if !app.is_remote() {
+                                watcher.watch(&app.cwd);
+                            }
                         }
-                    }
-                    Event::Mouse(ev) => {
-                        let action =
-                            map_mouse_event(ev, &app.mode, app.list_area, app.preview_area);
-                        if !matches!(action, Action::None) {
-                            handle_action(&mut app, &lua, action, &channels);
+                        Event::Mouse(ev) => {
+                            let action = map_mouse_event(
+                                ev,
+                                &app.mode,
+                                app.list_area,
+                                app.parent_inner_area,
+                                app.preview_area,
+                                app.editor_area,
+                            );
+                            if !matches!(action, Action::None) {
+                                let prev_workspace = app.workspace;
+                                let prev_ed_mode = app.editor.mode.lua_name();
+                                let suspend = handle_action(&mut app, &lua, action, &channels);
+
+                                let now_ed_mode = app.editor.mode.lua_name();
+                                if app.workspace != prev_workspace
+                                    || (app.workspace == WorkspaceMode::Project
+                                        && now_ed_mode != prev_ed_mode)
+                                {
+                                    let errs = lua.dispatch_mode_change(
+                                        app.workspace.lua_name(),
+                                        prev_workspace.lua_name(),
+                                        (app.workspace == WorkspaceMode::Project)
+                                            .then_some(now_ed_mode),
+                                        &app.cwd,
+                                        app.project_root.as_deref(),
+                                    );
+                                    report_lua_errors(&mut app, &errs);
+                                    let _ = apply_lua_commands(&mut app, &lua, &channels);
+                                }
+
+                                if !app.is_remote() {
+                                    watcher.watch(&app.cwd);
+                                }
+
+                                if let Some(action) = suspend {
+                                    execute_suspend_flow(
+                                        terminal,
+                                        &mut app,
+                                        action,
+                                        &mut input,
+                                        &channels,
+                                        &mut watch_deadline,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
                         }
+                        Event::Resize(_, _) => {}
+                        _ => {}
                     }
-                    Event::Resize(_, _) => {}
-                    _ => {}
                 }
             }
             Some(preview_res) = preview_rx.recv() => {
@@ -678,8 +784,26 @@ async fn run_app(
                         remote_path,
                         local_path,
                         entry,
+                        force_external,
                     } => {
-                        if entry.kind == FileKind::Text {
+                        if entry.kind == FileKind::Text
+                            && !force_external
+                            && app.config.project.open_on_enter
+                        {
+                            let target = RemoteBufferTarget {
+                                session,
+                                remote_path: remote_path.clone(),
+                            };
+                            match app.open_file_in_editor(local_path, Some(target)) {
+                                Ok(()) => {
+                                    app.set_info(format!(
+                                        "Opened remote {} in editor",
+                                        entry.name
+                                    ));
+                                }
+                                Err(err) => app.set_error(format!("{err}")),
+                            }
+                        } else if entry.kind == FileKind::Text {
                             let editor = resolve_default_editor(app.config.editor.as_deref());
                             execute_suspend_flow(
                                 terminal,
@@ -780,6 +904,9 @@ async fn run_app(
 
                         app.config.apply_safe_reload(fresh_cfg);
                         app.refresh_parent_entries();
+                        if preview_changed {
+                            app.editor.invalidate_all_highlights();
+                        }
                         bar_eval = fresh_bar_eval;
                         last_bar_error = None;
                         if let Ok(mut guard) = preview_cfg.write() {
@@ -914,7 +1041,155 @@ fn handle_action(
 
     match action {
         Action::None => {}
-        Action::Quit => app.should_quit = true,
+        Action::Quit => {
+            if app.editor.has_dirty_buffers() {
+                app.set_error(
+                    "Unsaved editor changes — save (:w), close (:q!), or force quit (:qa!)",
+                );
+            } else {
+                app.should_quit = true;
+            }
+        }
+        Action::ToggleProjectMode => {
+            app.toggle_project_mode();
+            if app.workspace == WorkspaceMode::Project {
+                if app.main_pane == MainPaneKind::Preview {
+                    needs_preview = true;
+                }
+            } else {
+                needs_preview = true;
+            }
+        }
+        Action::ToggleSidebar => {
+            if app.workspace == WorkspaceMode::Project {
+                app.sidebar_visible = !app.sidebar_visible;
+                if !app.sidebar_visible {
+                    app.project_focus = ProjectFocus::Main;
+                }
+            }
+        }
+        Action::ToggleFocus => {
+            if app.workspace == WorkspaceMode::Project {
+                if !app.sidebar_visible {
+                    app.sidebar_visible = true;
+                    app.project_focus = ProjectFocus::Sidebar;
+                } else {
+                    app.project_focus = match app.project_focus {
+                        ProjectFocus::Sidebar => {
+                            if app.editor.has_buffers() {
+                                app.main_pane = MainPaneKind::Editor;
+                            }
+                            ProjectFocus::Main
+                        }
+                        ProjectFocus::Main => ProjectFocus::Sidebar,
+                    };
+                }
+            }
+        }
+        Action::NextBuffer => {
+            if app.workspace == WorkspaceMode::Project && app.editor.has_buffers() {
+                app.editor.next_buffer();
+                app.main_pane = MainPaneKind::Editor;
+                app.project_focus = ProjectFocus::Main;
+            }
+        }
+        Action::PrevBuffer => {
+            if app.workspace == WorkspaceMode::Project && app.editor.has_buffers() {
+                app.editor.prev_buffer();
+                app.main_pane = MainPaneKind::Editor;
+                app.project_focus = ProjectFocus::Main;
+            }
+        }
+        Action::SelectBuffer(idx) => {
+            if app.workspace == WorkspaceMode::Project && app.editor.select_buffer(idx) {
+                app.main_pane = MainPaneKind::Editor;
+                app.project_focus = ProjectFocus::Main;
+            }
+        }
+        Action::ClickPane { col, row } => {
+            let at = ratatui::layout::Position::new(col, row);
+            if app.workspace == WorkspaceMode::Project
+                && let Some(&(_, tab_idx)) = app
+                    .editor_tab_hits
+                    .iter()
+                    .find(|(rect, _)| rect.contains(at))
+            {
+                app.editor.select_buffer(tab_idx);
+                app.main_pane = MainPaneKind::Editor;
+                app.project_focus = ProjectFocus::Main;
+            } else if app.workspace == WorkspaceMode::Project && app.editor_area.contains(at) {
+                app.project_focus = ProjectFocus::Main;
+                app.main_pane = MainPaneKind::Editor;
+                if app.editor_text_area.contains(at) {
+                    let rel_row = row.saturating_sub(app.editor_text_area.y) as usize;
+                    let rel_col = col.saturating_sub(app.editor_text_area.x) as usize;
+                    app.editor
+                        .click_text_cell(rel_row, rel_col, app.config.project.tab_width);
+                }
+            } else if app.list_area.contains(at) {
+                if app.workspace == WorkspaceMode::Project {
+                    app.project_focus = ProjectFocus::Sidebar;
+                }
+                if app.list_inner_area.contains(at) {
+                    let rel_row = row.saturating_sub(app.list_inner_area.y) as usize;
+                    let idx = app.list_state.offset().saturating_add(rel_row);
+                    if idx < app.entries.len() {
+                        if app.select_index(idx) {
+                            needs_preview = true;
+                        }
+                        if app.register_list_click(idx) {
+                            suspend_action = handle_action(app, lua, Action::Open, channels);
+                        }
+                    }
+                }
+            } else if app.workspace == WorkspaceMode::Explorer
+                && app.parent_inner_area.contains(at)
+            {
+                let rel_row = row.saturating_sub(app.parent_inner_area.y) as usize;
+                let idx = app.parent_list_state.offset().saturating_add(rel_row);
+                if let Some(entry) = app.parent_entries.get(idx).cloned() {
+                    if entry.is_dir {
+                        if app.is_remote() {
+                            spawn_remote_dir_load(app, entry.path, None, channels);
+                        } else if app.change_dir(entry.path, None).is_ok() {
+                            needs_preview = true;
+                        }
+                    } else if let Some(parent_dir) = entry.path.parent().map(Path::to_path_buf) {
+                        if app.is_remote() {
+                            spawn_remote_dir_load(app, parent_dir, Some(entry.path), channels);
+                        } else if app.change_dir(parent_dir, Some(&entry.path)).is_ok() {
+                            needs_preview = true;
+                        }
+                    }
+                }
+            } else if app.workspace == WorkspaceMode::Project && app.preview_area.contains(at) {
+                app.project_focus = ProjectFocus::Main;
+            }
+        }
+        Action::MiddleClickPane { col, row } => {
+            let at = ratatui::layout::Position::new(col, row);
+            if app.workspace == WorkspaceMode::Project
+                && let Some(&(_, tab_idx)) = app
+                    .editor_tab_hits
+                    .iter()
+                    .find(|(rect, _)| rect.contains(at))
+            {
+                app.editor.select_buffer(tab_idx);
+                match app.editor.close_active(false) {
+                    Ok(now_empty) => {
+                        if now_empty {
+                            app.main_pane = MainPaneKind::Preview;
+                            app.project_focus = ProjectFocus::Sidebar;
+                            needs_preview = true;
+                        }
+                    }
+                    Err(msg) => app.set_error(msg),
+                }
+            }
+        }
+        Action::ScrollEditor(delta) => {
+            app.editor.scroll_viewport(delta);
+        }
         Action::Move(delta) => needs_preview = app.move_cursor(delta),
         Action::JumpTop => needs_preview = app.jump_top(),
         Action::JumpBottom => needs_preview = app.jump_bottom(),
@@ -932,7 +1207,8 @@ fn handle_action(
                 }
             }
         }
-        Action::Open => {
+        Action::Open | Action::OpenExternal => {
+            let force_external = matches!(action, Action::OpenExternal);
             if let Some(entry) = app.selected_entry().cloned() {
                 if entry.is_dir {
                     if app.is_remote() {
@@ -945,6 +1221,7 @@ fn handle_action(
                     }
                 } else if let Some(sess) = app.remote.clone() {
                     if entry.kind == FileKind::Text
+                        && force_external
                         && app.config.ssh.edit_mode == SshEditMode::Remote
                     {
                         let editor = resolve_default_editor(app.config.editor.as_deref());
@@ -953,6 +1230,12 @@ fn handle_action(
                             remote_path: entry.path,
                             editor,
                         });
+                    } else if entry.kind != FileKind::Text
+                        && !force_external
+                        && app.workspace == WorkspaceMode::Project
+                    {
+                        app.main_pane = MainPaneKind::Preview;
+                        needs_preview = true;
                     } else {
                         app.set_info(format!("Downloading {}...", entry.name));
                         let tx = channels.remote_file_tx.clone();
@@ -966,11 +1249,56 @@ fn handle_action(
                                     remote_path: entry.path.clone(),
                                     local_path,
                                     entry,
+                                    force_external,
                                 },
                                 Err(e) => RemoteFileReady::Err(format!("{e}")),
                             };
                             let _ = tx.send(res);
                         });
+                    }
+                } else if !force_external
+                    && app.workspace == WorkspaceMode::Project
+                    && entry.kind != FileKind::Text
+                {
+                    // Non-text media/PDF/archive in Project Mode renders natively in the big pane.
+                    app.main_pane = MainPaneKind::Preview;
+                    needs_preview = true;
+                } else if !force_external && entry.kind == FileKind::Text {
+                    let (outcome, errs) = lua.dispatch_open(&entry);
+                    report_lua_errors(app, &errs);
+                    let _ = apply_lua_commands(app, lua, channels);
+                    match outcome {
+                        OpenHookOutcome::Handled => {}
+                        OpenHookOutcome::Command {
+                            program,
+                            args,
+                            terminal,
+                        } => {
+                            suspend_action = Some(SuspendAction::Open(OpenSpec {
+                                program,
+                                args,
+                                terminal,
+                                reload_path: terminal.then(|| entry.path.clone()),
+                            }));
+                        }
+                        OpenHookOutcome::Pass => {
+                            if app.config.project.open_on_enter
+                                || app.workspace == WorkspaceMode::Project
+                            {
+                                if let Err(err) = app.open_file_in_editor(entry.path.clone(), None)
+                                {
+                                    app.set_error(format!("{err}"));
+                                }
+                            } else {
+                                let editor = resolve_default_editor(app.config.editor.as_deref());
+                                suspend_action = Some(SuspendAction::Open(OpenSpec {
+                                    program: editor,
+                                    args: vec![entry.path.to_string_lossy().into_owned()],
+                                    terminal: true,
+                                    reload_path: Some(entry.path.clone()),
+                                }));
+                            }
+                        }
                     }
                 } else if let Some(spec) = resolve_open_spec(app, lua, &entry, channels) {
                     suspend_action = Some(SuspendAction::Open(spec));
@@ -978,7 +1306,9 @@ fn handle_action(
             }
         }
         Action::GoParent => {
-            if app.is_remote() {
+            if !app.can_go_parent() {
+                app.set_info("At project root");
+            } else if app.is_remote() {
                 if let Some(parent) = app.cwd.parent().map(Path::to_path_buf)
                     && parent != app.cwd
                 {
@@ -993,7 +1323,20 @@ fn handle_action(
             }
         }
         Action::GoHome => {
-            if let Some(ref sess) = app.remote {
+            if app.workspace == WorkspaceMode::Project
+                && let Some(root) = app.project_root.clone()
+            {
+                if root != app.cwd {
+                    if app.is_remote() {
+                        spawn_remote_dir_load(app, root, None, channels);
+                    } else {
+                        match app.change_dir(root, None) {
+                            Ok(()) => needs_preview = true,
+                            Err(err) => app.set_error(format!("{err}")),
+                        }
+                    }
+                }
+            } else if let Some(ref sess) = app.remote {
                 let target = sess.remote_home.clone();
                 if target != app.cwd {
                     spawn_remote_dir_load(app, target, None, channels);
@@ -1348,14 +1691,20 @@ fn handle_action(
         Action::StartFuzzyFind => {
             app.fuzzy_generation = app.fuzzy_generation.wrapping_add(1);
             let generation = app.fuzzy_generation;
+            let search_root = if app.workspace == WorkspaceMode::Project {
+                app.project_root
+                    .clone()
+                    .unwrap_or_else(|| app.cwd.clone())
+            } else {
+                app.cwd.clone()
+            };
             if let Some(sess) = app.remote.clone() {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let cancel_bg = Arc::clone(&cancel);
-                let cwd = app.cwd.clone();
                 let show_hidden = app.show_hidden;
                 let tx = channels.fuzzy_tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(found) = sess.remote_find_entries(&cwd, show_hidden).await
+                    if let Ok(found) = sess.remote_find_entries(&search_root, show_hidden).await
                         && !cancel_bg.load(Ordering::Relaxed)
                     {
                         let candidates: Vec<FuzzyCandidate> = found
@@ -1383,7 +1732,7 @@ fn handle_action(
             } else {
                 let cancel = spawn_fuzzy_walk(
                     generation,
-                    app.cwd.clone(),
+                    search_root,
                     app.show_hidden,
                     channels.fuzzy_tx.clone(),
                 );
@@ -1630,6 +1979,157 @@ fn handle_action(
     }
 
     suspend_action
+}
+
+fn handle_editor_action(
+    app: &mut App,
+    action: EditorAction,
+    channels: &Channels,
+) -> Option<SuspendAction> {
+    match action {
+        EditorAction::None => None,
+        EditorAction::Status(msg) => {
+            app.set_info(msg);
+            None
+        }
+        EditorAction::Error(msg) => {
+            app.set_error(msg);
+            None
+        }
+        EditorAction::YankOsc52(text) => {
+            let seq = ops::osc52_clipboard_sequence(&text);
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(seq.as_bytes());
+            let _ = stdout.flush();
+            None
+        }
+        EditorAction::ToggleProjectMode => {
+            app.toggle_project_mode();
+            if app.workspace == WorkspaceMode::Explorer
+                && let Some(req) = app.make_preview_request()
+            {
+                let _ = channels.preview_tx.send(req);
+            }
+            None
+        }
+        EditorAction::ToggleSidebar => {
+            app.sidebar_visible = !app.sidebar_visible;
+            if !app.sidebar_visible {
+                app.project_focus = ProjectFocus::Main;
+            }
+            None
+        }
+        EditorAction::FocusSidebar => {
+            app.sidebar_visible = true;
+            app.project_focus = ProjectFocus::Sidebar;
+            None
+        }
+        EditorAction::CloseBuffer { force } => {
+            match app.editor.close_active(force) {
+                Ok(now_empty) => {
+                    if now_empty {
+                        app.main_pane = MainPaneKind::Preview;
+                        app.project_focus = ProjectFocus::Sidebar;
+                        if let Some(req) = app.make_preview_request() {
+                            let _ = channels.preview_tx.send(req);
+                        }
+                    }
+                }
+                Err(msg) => app.set_error(msg),
+            }
+            None
+        }
+        EditorAction::QuitApp { force } => {
+            if !force && app.editor.has_dirty_buffers() {
+                app.set_error(
+                    "Unsaved editor changes — save (:w), close (:q!), or force quit (:qa!)",
+                );
+            } else {
+                app.should_quit = true;
+            }
+            None
+        }
+        EditorAction::SaveCurrent(explicit_path) => {
+            let cwd = app.cwd.clone();
+            let buf = app.editor.active_buffer_mut()?;
+            let target = match explicit_path {
+                Some(p) => {
+                    if p.is_absolute() {
+                        Some(p)
+                    } else {
+                        Some(cwd.join(p))
+                    }
+                }
+                None => buf.path.clone(),
+            };
+            let Some(local_path) = target else {
+                app.set_error("No file name (use :w <path>)");
+                return None;
+            };
+            if let Err(err) = editor::edit::write_rope_to_disk(&buf.rope, &local_path) {
+                app.set_error(format!("Save failed: {err}"));
+                return None;
+            }
+            let first_line = (buf.rope.len_lines() > 0).then(|| buf.rope.line(0).to_string());
+            let path_changed = buf.path.as_deref() != Some(local_path.as_path());
+            buf.path = Some(local_path.clone());
+            buf.dirty = false;
+            if path_changed {
+                buf.highlighter
+                    .reset_for_path(Some(&local_path), first_line.as_deref());
+            }
+
+            if let Some(rem) = buf.remote.clone() {
+                let tx = channels.op_tx.clone();
+                let name = rem
+                    .remote_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rem.remote_path.display().to_string());
+                let host = rem.session.display_label();
+                app.op_in_progress = true;
+                app.set_info(format!("Uploading {name} to {host}..."));
+                tokio::spawn(async move {
+                    let res = match rem.session.upload_file(&local_path, &rem.remote_path).await {
+                        Ok(_) => TaskResult::Ok {
+                            message: format!("Saved & uploaded {name} to {host}"),
+                            select_path: Some(rem.remote_path),
+                            clear_clipboard: false,
+                        },
+                        Err(e) => TaskResult::Err(format!("Upload failed: {e}")),
+                    };
+                    let _ = tx.send(res);
+                });
+            } else {
+                let name = local_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| local_path.display().to_string());
+                app.set_info(format!("Saved {name}"));
+            }
+            None
+        }
+        EditorAction::OpenPath(raw_path) => {
+            let resolved = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                app.cwd.join(raw_path)
+            };
+            if let Err(err) = app.open_file_in_editor(resolved, None) {
+                app.set_error(format!("{err}"));
+            }
+            None
+        }
+        EditorAction::OpenExternal(path) => {
+            let editor_bin = resolve_default_editor(app.config.editor.as_deref());
+            Some(SuspendAction::Open(OpenSpec {
+                program: editor_bin,
+                args: vec![path.to_string_lossy().into_owned()],
+                terminal: true,
+                reload_path: Some(path),
+            }))
+        }
+    }
 }
 
 fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {

@@ -363,6 +363,44 @@ pub struct StyledSegment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineNumberMode {
+    Off,
+    Absolute,
+    Relative,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectConfig {
+    pub sidebar: SidebarSide,
+    pub sidebar_ratio: u16,
+    pub show_sidebar: bool,
+    pub open_on_enter: bool,
+    pub line_numbers: LineNumberMode,
+    pub tab_width: usize,
+    pub expand_tabs: bool,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            sidebar: SidebarSide::Left,
+            sidebar_ratio: 25,
+            show_sidebar: true,
+            open_on_enter: true,
+            line_numbers: LineNumberMode::Relative,
+            tab_width: 4,
+            expand_tabs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SshEditMode {
     Local,
     Remote,
@@ -488,6 +526,7 @@ pub struct Config {
     pub header: BarConfig,
     pub status: BarConfig,
     pub ssh: SshConfig,
+    pub project: ProjectConfig,
 }
 
 impl Default for Config {
@@ -509,6 +548,7 @@ impl Default for Config {
             header: BarConfig::default_header(),
             status: BarConfig::default_status(),
             ssh: SshConfig::default(),
+            project: ProjectConfig::default(),
         }
     }
 }
@@ -548,6 +588,7 @@ impl Config {
         self.header = fresh.header;
         self.status = fresh.status;
         self.ssh = fresh.ssh;
+        self.project = fresh.project;
     }
 }
 
@@ -634,6 +675,23 @@ pub fn parse_ssh_edit_mode(raw: &str) -> Option<SshEditMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "local" => Some(SshEditMode::Local),
         "remote" => Some(SshEditMode::Remote),
+        _ => None,
+    }
+}
+
+pub fn parse_sidebar_side(raw: &str) -> Option<SidebarSide> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(SidebarSide::Left),
+        "right" => Some(SidebarSide::Right),
+        _ => None,
+    }
+}
+
+pub fn parse_line_number_mode(raw: &str) -> Option<LineNumberMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "false" => Some(LineNumberMode::Off),
+        "absolute" | "abs" | "on" | "true" => Some(LineNumberMode::Absolute),
+        "relative" | "rel" => Some(LineNumberMode::Relative),
         _ => None,
     }
 }

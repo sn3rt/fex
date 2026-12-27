@@ -11,6 +11,7 @@ use ratatui::widgets::ListState;
 
 use crate::config::{Config, DirSizeMode, PaneKind};
 use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
+use crate::editor::{EditorMode, EditorState, RemoteBufferTarget};
 use crate::fs_entry::{FileEntry, FileKind, SortMode, read_dir_entries, sort_entries};
 use crate::ops::Clipboard;
 use crate::preview::video_player::{VideoCommand, VideoFrame, VideoFrameContent, pack_size};
@@ -174,6 +175,33 @@ pub enum InputMode {
     Help,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Explorer,
+    Project,
+}
+
+impl WorkspaceMode {
+    pub fn lua_name(self) -> &'static str {
+        match self {
+            Self::Explorer => "explorer",
+            Self::Project => "project",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectFocus {
+    Main,
+    Sidebar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainPaneKind {
+    Editor,
+    Preview,
+}
+
 #[derive(Debug, Clone)]
 pub struct StatusMessage {
     pub text: String,
@@ -227,10 +255,23 @@ pub struct App {
     pub status: Option<StatusMessage>,
     pub should_quit: bool,
     pub op_in_progress: bool,
-    /// Where the file list and the preview were last drawn, so the mouse
-    /// wheel scrolls whichever it is over.
+    /// Dual-mode workspace state (Explorer vs Project / Edit Mode).
+    pub workspace: WorkspaceMode,
+    pub project_focus: ProjectFocus,
+    pub main_pane: MainPaneKind,
+    pub project_root: Option<PathBuf>,
+    pub sidebar_visible: bool,
+    pub editor: EditorState,
+    /// Where the file list, preview, and editor were last drawn, so the mouse
+    /// can click-to-focus and scroll whichever pane it is over.
     pub list_area: Rect,
+    pub list_inner_area: Rect,
+    pub parent_inner_area: Rect,
     pub preview_area: Rect,
+    pub editor_area: Rect,
+    pub editor_text_area: Rect,
+    pub editor_tab_hits: Vec<(Rect, usize)>,
+    pub last_list_click: Option<(std::time::Instant, usize)>,
 }
 
 impl App {
@@ -238,6 +279,7 @@ impl App {
         let cwd = fs::canonicalize(&start_dir).unwrap_or(start_dir);
         let show_hidden = config.show_hidden;
         let sort_mode = config.sort_mode;
+        let sidebar_visible = config.project.show_sidebar;
         let mut app = Self {
             config,
             cwd,
@@ -269,8 +311,20 @@ impl App {
             status: None,
             should_quit: false,
             op_in_progress: false,
+            workspace: WorkspaceMode::Explorer,
+            project_focus: ProjectFocus::Sidebar,
+            main_pane: MainPaneKind::Preview,
+            project_root: None,
+            sidebar_visible,
+            editor: EditorState::new(),
             list_area: Rect::default(),
+            list_inner_area: Rect::default(),
+            parent_inner_area: Rect::default(),
             preview_area: Rect::default(),
+            editor_area: Rect::default(),
+            editor_text_area: Rect::default(),
+            editor_tab_hits: Vec::new(),
+            last_list_click: None,
         };
         app.reload_dir(None)?;
         Ok(app)
@@ -304,6 +358,112 @@ impl App {
 
     pub fn is_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    pub fn is_editor_focused(&self) -> bool {
+        self.workspace == WorkspaceMode::Project
+            && self.project_focus == ProjectFocus::Main
+            && self.main_pane == MainPaneKind::Editor
+            && matches!(self.mode, InputMode::Normal)
+    }
+
+    pub fn is_editor_prompt_active(&self) -> bool {
+        self.is_editor_focused()
+            && matches!(
+                self.editor.mode,
+                EditorMode::Command(_) | EditorMode::Search { .. }
+            )
+    }
+
+    pub fn enter_project_mode(&mut self, root_dir: Option<PathBuf>) {
+        let root = root_dir.unwrap_or_else(|| self.cwd.clone());
+        self.project_root = Some(root);
+        self.workspace = WorkspaceMode::Project;
+        self.sidebar_visible = self.config.project.show_sidebar;
+        if self.editor.has_buffers() {
+            self.main_pane = MainPaneKind::Editor;
+            self.project_focus = ProjectFocus::Main;
+        } else {
+            self.main_pane = MainPaneKind::Preview;
+            self.project_focus = ProjectFocus::Sidebar;
+        }
+    }
+
+    pub fn exit_project_mode(&mut self) {
+        self.workspace = WorkspaceMode::Explorer;
+        self.project_root = None;
+        self.editor.mode = EditorMode::Normal;
+        self.editor.pending = None;
+        self.editor.count_prefix = None;
+    }
+
+    pub fn toggle_project_mode(&mut self) {
+        match self.workspace {
+            WorkspaceMode::Explorer => self.enter_project_mode(None),
+            WorkspaceMode::Project => self.exit_project_mode(),
+        }
+    }
+
+    pub fn open_file_in_editor(
+        &mut self,
+        local_path: PathBuf,
+        remote: Option<RemoteBufferTarget>,
+    ) -> Result<()> {
+        let syntax_theme = self.config.preview.syntax_theme.clone();
+        self.editor.open_file(local_path.clone(), remote, &syntax_theme)?;
+        if self.workspace == WorkspaceMode::Explorer {
+            let root = local_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.cwd.clone());
+            // When opening via remote cache path, keep current remote cwd as project root.
+            let effective_root = if self.remote.is_some() {
+                self.cwd.clone()
+            } else {
+                root
+            };
+            self.project_root = Some(effective_root);
+            self.workspace = WorkspaceMode::Project;
+            self.sidebar_visible = self.config.project.show_sidebar;
+        } else if self.project_root.is_none() {
+            self.project_root = Some(self.cwd.clone());
+        }
+        self.main_pane = MainPaneKind::Editor;
+        self.project_focus = ProjectFocus::Main;
+        Ok(())
+    }
+
+    pub fn sidebar_project_title(&self) -> String {
+        if let Some(ref root) = self.project_root {
+            let root_name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.display().to_string());
+            if let Ok(rel) = self.cwd.strip_prefix(root)
+                && !rel.as_os_str().is_empty()
+            {
+                return format!(" {root_name}/{}/ ", rel.display());
+            }
+            return format!(" {root_name}/ ");
+        }
+        format!(" Files ({}) ", self.entries.len())
+    }
+
+    pub fn can_go_parent(&self) -> bool {
+        if self.workspace == WorkspaceMode::Project
+            && let Some(ref root) = self.project_root
+        {
+            if &self.cwd == root {
+                return false;
+            }
+            if let Some(parent) = self.cwd.parent()
+                && !parent.starts_with(root)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn current_remote_id(&self) -> Option<u64> {
@@ -550,6 +710,35 @@ impl App {
         }
     }
 
+    pub fn select_index(&mut self, idx: usize) -> bool {
+        if idx >= self.entries.len() {
+            return false;
+        }
+        if self.list_state.selected() != Some(idx) {
+            self.list_state.select(Some(idx));
+            self.record_history();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a click on list row `idx` and returns `true` when it completes a
+    /// double-click on the same row within 450 ms.
+    pub fn register_list_click(&mut self, idx: usize) -> bool {
+        const DOUBLE_CLICK_MS: u128 = 450;
+        let now = std::time::Instant::now();
+        if let Some((prev_at, prev_idx)) = self.last_list_click
+            && prev_idx == idx
+            && now.duration_since(prev_at).as_millis() <= DOUBLE_CLICK_MS
+        {
+            self.last_list_click = None;
+            return true;
+        }
+        self.last_list_click = Some((now, idx));
+        false
+    }
+
     pub fn jump_top(&mut self) -> bool {
         if self.entries.is_empty() || self.list_state.selected() == Some(0) {
             return false;
@@ -586,6 +775,10 @@ impl App {
     }
 
     pub fn go_parent(&mut self) -> Result<bool> {
+        if !self.can_go_parent() {
+            self.set_info("At project root");
+            return Ok(false);
+        }
         let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
             return Ok(false);
         };
@@ -595,6 +788,15 @@ impl App {
     }
 
     pub fn go_home(&mut self) -> Result<bool> {
+        if self.workspace == WorkspaceMode::Project
+            && let Some(root) = self.project_root.clone()
+        {
+            if root == self.cwd {
+                return Ok(false);
+            }
+            self.change_dir(root, None)?;
+            return Ok(true);
+        }
         let home = std::env::var("HOME").context("HOME environment variable is not set")?;
         let home_path = PathBuf::from(home);
         if home_path == self.cwd {
@@ -998,5 +1200,59 @@ mod tests {
 
         assert!(app.clear_filter());
         assert_eq!(app.entries.len(), 3);
+    }
+
+    #[test]
+    fn project_mode_scopes_navigation_to_project_root() {
+        let outer = TempDir::new().unwrap();
+        let proj = outer.path().join("myproj");
+        let sub = proj.join("src");
+        fs::create_dir_all(&sub).unwrap();
+        let main_rs = sub.join("main.rs");
+        fs::write(&main_rs, "fn main() {}\n").unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\n").unwrap();
+
+        let mut app = App::new(proj.clone(), Config::default()).unwrap();
+        let canon_proj = app.cwd.clone();
+
+        // Ctrl-e inside `myproj` sets `myproj` as project_root.
+        app.toggle_project_mode();
+        assert_eq!(app.workspace, WorkspaceMode::Project);
+        assert_eq!(app.project_root.as_deref(), Some(canon_proj.as_path()));
+
+        // Climbing upward from project_root is blocked.
+        assert!(!app.can_go_parent());
+        assert!(!app.go_parent().unwrap());
+        assert_eq!(app.cwd, canon_proj);
+
+        // Navigating deeper into `src` is allowed, and returning up to `myproj` works.
+        app.change_dir(sub.clone(), None).unwrap();
+        assert!(app.can_go_parent());
+        assert_eq!(app.sidebar_project_title(), " myproj/src/ ");
+        assert!(app.go_parent().unwrap());
+        assert_eq!(app.cwd, canon_proj);
+        assert!(!app.can_go_parent());
+
+        // `~` inside Project Mode jumps to project_root rather than $HOME.
+        app.change_dir(sub.clone(), None).unwrap();
+        assert!(app.go_home().unwrap());
+        assert_eq!(app.cwd, canon_proj);
+
+        // Exiting Project Mode lifts the boundary so Explorer can climb above `myproj`.
+        app.toggle_project_mode();
+        assert_eq!(app.workspace, WorkspaceMode::Explorer);
+        assert!(app.project_root.is_none());
+        assert!(app.can_go_parent());
+
+        // Opening a file directly from Explorer Mode sets its parent dir as project_root.
+        app.change_dir(sub.clone(), None).unwrap();
+        let canon_sub = app.cwd.clone();
+        app.open_file_in_editor(canon_sub.join("main.rs"), None)
+            .unwrap();
+        assert_eq!(app.workspace, WorkspaceMode::Project);
+        assert_eq!(app.project_root.as_deref(), Some(canon_sub.as_path()));
+        assert_eq!(app.project_focus, ProjectFocus::Main);
+        assert_eq!(app.main_pane, MainPaneKind::Editor);
+        assert!(!app.can_go_parent());
     }
 }
