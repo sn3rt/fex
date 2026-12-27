@@ -12,7 +12,7 @@ use ratatui_image::protocol::StatefulProtocol;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::{PreviewConfig, executable_on_path};
+use crate::config::{PreviewConfig, SyntaxColorConfig, ThemeConfig, executable_on_path};
 use crate::fs_entry::{
     FileEntry, FileKind, SortMode, format_permissions, format_size, format_time, read_dir_entries,
 };
@@ -104,6 +104,7 @@ pub struct PreviewResult {
 pub fn spawn_preview_worker(
     picker: Picker,
     preview_cfg: Arc<RwLock<PreviewConfig>>,
+    syntax_ctx: Arc<RwLock<(ThemeConfig, SyntaxColorConfig)>>,
 ) -> (
     mpsc::UnboundedSender<PreviewRequest>,
     mpsc::UnboundedReceiver<PreviewResult>,
@@ -126,6 +127,10 @@ pub fn spawn_preview_worker(
 
             let picker_clone = picker.clone();
             let cfg_clone = preview_cfg.read().map(|c| c.clone()).unwrap_or_default();
+            let (theme_clone, syntax_clone) = syntax_ctx
+                .read()
+                .map(|c| c.clone())
+                .unwrap_or_else(|_| (ThemeConfig::default(), SyntaxColorConfig::default()));
             let res_tx_clone = res_tx.clone();
 
             active_task = Some(tokio::spawn(async move {
@@ -139,7 +144,9 @@ pub fn spawn_preview_worker(
                     tokio::time::sleep(Duration::from_millis(cfg_clone.debounce_ms)).await;
                 }
 
-                let content = generate_preview(&latest, picker_clone, cfg_clone).await;
+                let content =
+                    generate_preview(&latest, picker_clone, cfg_clone, theme_clone, syntax_clone)
+                        .await;
                 let _ = res_tx_clone.send(PreviewResult {
                     generation: latest.generation,
                     content,
@@ -159,9 +166,12 @@ async fn generate_preview(
     req: &PreviewRequest,
     picker: Picker,
     preview_cfg: PreviewConfig,
+    ui_theme: ThemeConfig,
+    syntax_colors: SyntaxColorConfig,
 ) -> PreviewContent {
     if let Some(ref session) = req.remote {
-        return generate_remote_preview(req, session, picker, preview_cfg).await;
+        return generate_remote_preview(req, session, picker, preview_cfg, ui_theme, syntax_colors)
+            .await;
     }
 
     let path = req.path.clone();
@@ -184,7 +194,10 @@ async fn generate_preview(
         }
         FileKind::Text => {
             let path_for_meta = path.clone();
-            match tokio::task::spawn_blocking(move || load_text_preview(&path, &preview_cfg)).await
+            match tokio::task::spawn_blocking(move || {
+                load_text_preview(&path, &preview_cfg, &ui_theme, &syntax_colors)
+            })
+            .await
             {
                 Ok(Ok(TextPreviewOutcome::Text(tp))) => PreviewContent::Text(tp),
                 Ok(Ok(TextPreviewOutcome::Binary)) => metadata_fallback(path_for_meta).await,
@@ -331,6 +344,8 @@ async fn generate_remote_preview(
     session: &Arc<SshSession>,
     picker: Picker,
     preview_cfg: PreviewConfig,
+    ui_theme: ThemeConfig,
+    syntax_colors: SyntaxColorConfig,
 ) -> PreviewContent {
     let remote_path = req.path.clone();
 
@@ -354,7 +369,14 @@ async fn generate_remote_preview(
             Ok((bytes, truncated)) => {
                 let path_for_syntax = remote_path.clone();
                 match tokio::task::spawn_blocking(move || {
-                    load_text_preview_from_bytes(&path_for_syntax, bytes, truncated, &preview_cfg)
+                    load_text_preview_from_bytes(
+                        &path_for_syntax,
+                        bytes,
+                        truncated,
+                        &preview_cfg,
+                        &ui_theme,
+                        &syntax_colors,
+                    )
                 })
                 .await
                 {
@@ -381,7 +403,14 @@ async fn generate_remote_preview(
                             remote: None,
                             ..req.clone()
                         };
-                        return Box::pin(generate_preview(&local_req, picker, preview_cfg)).await;
+                        return Box::pin(generate_preview(
+                            &local_req,
+                            picker,
+                            preview_cfg,
+                            ui_theme,
+                            syntax_colors,
+                        ))
+                        .await;
                     }
                     Err(e) => return PreviewContent::Error(format!("SSH download failed: {e}")),
                 }
@@ -418,7 +447,14 @@ async fn generate_remote_preview(
                         remote: None,
                         ..req.clone()
                     };
-                    Box::pin(generate_preview(&local_req, picker, preview_cfg)).await
+                    Box::pin(generate_preview(
+                        &local_req,
+                        picker,
+                        preview_cfg,
+                        ui_theme,
+                        syntax_colors,
+                    ))
+                    .await
                 }
                 Err(e) => PreviewContent::Error(format!("SSH download failed: {e}")),
             }

@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::fs_entry::{FileEntry, FileKind, SortMode, sort_entries};
+use crate::ops::{ProgressReporter, TransferKind, TransferProgress};
 use crate::remote::sftp::{SftpClient, SftpStatusError, join_remote_path};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -330,16 +332,20 @@ enum SftpCommand {
     UploadFile {
         local_path: PathBuf,
         remote_path: String,
+        progress: Option<(mpsc::UnboundedSender<TransferProgress>, String)>,
         reply: oneshot::Sender<Result<u64>>,
     },
-    DownloadRecursive {
-        remote_path: String,
-        local_dest: PathBuf,
+    DownloadBatch {
+        items: Vec<(String, PathBuf)>,
+        progress: Option<(mpsc::UnboundedSender<TransferProgress>, TransferKind, String)>,
         reply: oneshot::Sender<Result<()>>,
     },
-    UploadRecursive {
-        local_path: PathBuf,
-        remote_dest: String,
+    UploadBatch {
+        items: Vec<(PathBuf, String)>,
+        progress: Option<(mpsc::UnboundedSender<TransferProgress>, TransferKind, String)>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ReopenChannel {
         reply: oneshot::Sender<Result<()>>,
     },
     UniqueRemotePath {
@@ -382,8 +388,9 @@ impl SftpCommand {
             Self::ReadPrefix { reply, .. } => reply.is_closed(),
             Self::DownloadFile { reply, .. } => reply.is_closed(),
             Self::UploadFile { reply, .. } => reply.is_closed(),
-            Self::DownloadRecursive { reply, .. } => reply.is_closed(),
-            Self::UploadRecursive { reply, .. } => reply.is_closed(),
+            Self::DownloadBatch { reply, .. } => reply.is_closed(),
+            Self::UploadBatch { reply, .. } => reply.is_closed(),
+            Self::ReopenChannel { reply } => reply.is_closed(),
             Self::UniqueRemotePath { reply, .. } => reply.is_closed(),
             Self::CreateFile { reply, .. } => reply.is_closed(),
             Self::CreateDir { reply, .. } => reply.is_closed(),
@@ -477,13 +484,7 @@ impl SshSession {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let lower = stderr.to_ascii_lowercase();
-            let needs_prompt = lower.contains("permission denied")
-                || lower.contains("host key verification failed")
-                || lower.contains("passphrase")
-                || lower.contains("keyboard-interactive")
-                || lower.contains("authentication");
-            if needs_prompt {
+            if stderr_needs_interactive_auth(&stderr) {
                 return Ok(ConnectOutcome::NeedsInteractiveAuth);
             }
             let msg = stderr.trim();
@@ -505,7 +506,17 @@ impl SshSession {
     ) -> Result<(u64, PathBuf)> {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let sock = Self::make_control_socket(target, id)?;
-        let _ = fs::remove_file(&sock);
+        Self::establish_master_interactive_at(target, &sock, control_persist)?;
+        Ok((id, sock))
+    }
+
+    fn establish_master_interactive_at(
+        target: &SshTarget,
+        sock: &Path,
+        control_persist: u64,
+    ) -> Result<()> {
+        let _ = fs::remove_file(sock);
+        eprintln!("SSH authentication for {}...", target.display_label());
 
         let mut cmd = std::process::Command::new("ssh");
         cmd.args([
@@ -532,10 +543,92 @@ impl SshSession {
             .status()
             .context("failed to run interactive ssh authentication")?;
         if !status.success() {
-            let _ = fs::remove_file(&sock);
+            let _ = fs::remove_file(sock);
             bail!("SSH authentication cancelled or failed ({status})");
         }
-        Ok((id, sock))
+        Ok(())
+    }
+
+    /// Checks via local Unix control socket whether the OpenSSH ControlMaster is still alive.
+    pub async fn check_master_alive(&self) -> bool {
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-O",
+            "check",
+            "-o",
+            &format!("ControlPath={}", self.control_socket.display()),
+        ]);
+        self.target.push_port_args(&mut cmd);
+        cmd.arg(self.target.ssh_destination())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().await.is_ok_and(|s| s.success())
+    }
+
+    /// Attempts to re-establish a dead ControlMaster non-interactively (keys / ssh-agent).
+    /// Returns `Ok(true)` if reconnected, `Ok(false)` if interactive password/2FA auth is needed.
+    pub async fn reconnect_master_non_interactive(&self, control_persist: u64) -> Result<bool> {
+        let _ = fs::remove_file(&self.control_socket);
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-M",
+            "-N",
+            "-f",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            &format!("ControlPersist={control_persist}"),
+            "-o",
+            &format!("ControlPath={}", self.control_socket.display()),
+        ]);
+        self.target.push_port_args(&mut cmd);
+        cmd.arg(self.target.ssh_destination())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let output = cmd
+            .output()
+            .await
+            .context("failed to launch ssh to reconnect")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr_needs_interactive_auth(&stderr) {
+                return Ok(false);
+            }
+            let msg = stderr.trim();
+            if msg.is_empty() {
+                bail!("ssh reconnect failed with status {}", output.status);
+            }
+            bail!("ssh reconnect failed: {msg}");
+        }
+
+        self.reopen_sftp_channel().await?;
+        Ok(true)
+    }
+
+    /// Re-establishes this session's ControlMaster interactively (must be called while
+    /// the TUI is suspended in cooked terminal mode).
+    pub fn reestablish_master_interactive(&self, control_persist: u64) -> Result<()> {
+        Self::establish_master_interactive_at(&self.target, &self.control_socket, control_persist)
+    }
+
+    pub async fn reopen_sftp_channel(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.sftp_tx
+            .send(SftpCommand::ReopenChannel { reply })
+            .map_err(|_| anyhow!("SFTP session closed"))?;
+        rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
     async fn spawn_sftp_channel(target: &SshTarget, control_socket: &Path) -> Result<SftpChannel> {
@@ -741,36 +834,55 @@ impl SshSession {
         Ok(cached)
     }
 
-    pub async fn upload_file(&self, local_path: &Path, remote_path: &Path) -> Result<u64> {
+    pub async fn upload_file_with_progress(
+        &self,
+        local_path: &Path,
+        remote_path: &Path,
+        progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    ) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
+        let transport = format!("SSH → {}", self.display_label());
         self.sftp_tx
             .send(SftpCommand::UploadFile {
                 local_path: local_path.to_path_buf(),
                 remote_path: remote_path.to_string_lossy().into_owned(),
+                progress: progress_tx.map(|tx| (tx, transport)),
                 reply,
             })
             .map_err(|_| anyhow!("SFTP session closed"))?;
         rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
-    pub async fn download_recursive(&self, remote_path: &Path, local_dest: &Path) -> Result<()> {
+    pub async fn download_batch_with_progress(
+        &self,
+        items: Vec<(String, PathBuf)>,
+        kind: TransferKind,
+        transport: String,
+        progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    ) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.sftp_tx
-            .send(SftpCommand::DownloadRecursive {
-                remote_path: remote_path.to_string_lossy().into_owned(),
-                local_dest: local_dest.to_path_buf(),
+            .send(SftpCommand::DownloadBatch {
+                items,
+                progress: progress_tx.map(|tx| (tx, kind, transport)),
                 reply,
             })
             .map_err(|_| anyhow!("SFTP session closed"))?;
         rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
-    pub async fn upload_recursive(&self, local_path: &Path, remote_dest: &Path) -> Result<()> {
+    pub async fn upload_batch_with_progress(
+        &self,
+        items: Vec<(PathBuf, String)>,
+        kind: TransferKind,
+        transport: String,
+        progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    ) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.sftp_tx
-            .send(SftpCommand::UploadRecursive {
-                local_path: local_path.to_path_buf(),
-                remote_dest: remote_dest.to_string_lossy().into_owned(),
+            .send(SftpCommand::UploadBatch {
+                items,
+                progress: progress_tx.map(|tx| (tx, kind, transport)),
                 reply,
             })
             .map_err(|_| anyhow!("SFTP session closed"))?;
@@ -856,26 +968,121 @@ impl SshSession {
         rx.await.map_err(|_| anyhow!("SFTP session closed"))?
     }
 
-    pub async fn copy_remote_entries(&self, sources: &[PathBuf], dest_dir: &Path) -> Result<usize> {
-        let mut count = 0;
+    pub async fn copy_remote_entries_with_progress(
+        &self,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    ) -> Result<usize> {
+        let transport = format!("SSH {}", self.display_label());
+        let mut reporter = progress_tx.map(|tx| {
+            let mut p = TransferProgress::new(TransferKind::RemoteCopy, transport, true);
+            p.scanning = true;
+            p.files_total = sources.len();
+            ProgressReporter::new(Some(tx), p)
+        });
+
+        let mut planned: Vec<(PathBuf, String, u64)> = Vec::with_capacity(sources.len());
+        let mut bytes_total = 0u64;
         for src in sources {
             let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let dst = self.unique_remote_path(dest_dir, name).await;
+            let src_bytes = match self.stat_entry(src).await {
+                Ok(entry) if !entry.is_dir => entry.size,
+                Ok(_) => self.remote_du_bytes(src).await.unwrap_or(0),
+                Err(_) => 0,
+            };
+            bytes_total = bytes_total.saturating_add(src_bytes);
+            planned.push((src.clone(), name.to_string(), src_bytes));
+            if let Some(ref mut r) = reporter {
+                r.progress.files_total = planned.len();
+                r.progress.bytes_total = bytes_total;
+                r.emit_throttled();
+            }
+        }
+
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = false;
+            r.progress.files_total = planned.len();
+            r.progress.bytes_total = bytes_total;
+            r.emit_now();
+        }
+
+        let mut count = 0usize;
+        let mut completed_bytes = 0u64;
+        for (src, name, src_bytes) in planned {
+            let dst = self.unique_remote_path(dest_dir, &name).await;
+            if let Some(ref mut r) = reporter {
+                r.set_current_item(name.clone());
+            }
             let remote_cmd = format!(
                 "cp -a -- {} {}",
                 shell_quote(&src.to_string_lossy()),
                 shell_quote(&dst.to_string_lossy())
             );
-            let out = self.run_remote_command(&remote_cmd).await?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
+            let mut child = self.spawn_remote_command(&remote_cmd)?;
+            let mut stderr_pipe = child.stderr.take();
+            let mut poll = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(400),
+                Duration::from_millis(400),
+            );
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let status = loop {
+                tokio::select! {
+                    st = child.wait() => break st?,
+                    _ = poll.tick(), if src_bytes > 0 && reporter.is_some() => {
+                        if let Some(dst_bytes) = self.remote_du_bytes(&dst).await
+                            && let Some(ref mut r) = reporter
+                        {
+                            r.progress.bytes_done = completed_bytes.saturating_add(dst_bytes.min(src_bytes));
+                            r.emit_now();
+                        }
+                    }
+                }
+            };
+
+            if !status.success() {
+                let mut err_buf = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    let _ = pipe.read_to_end(&mut err_buf).await;
+                }
+                let err = String::from_utf8_lossy(&err_buf);
                 bail!("remote copy failed: {}", err.trim());
             }
+
+            completed_bytes = completed_bytes.saturating_add(src_bytes);
             count += 1;
+            if let Some(ref mut r) = reporter {
+                r.progress.bytes_done = completed_bytes;
+                r.progress.files_done = count;
+                r.emit_now();
+            }
         }
         Ok(count)
+    }
+
+    fn spawn_remote_command(&self, shell_cmd: &str) -> Result<Child> {
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            &format!("ControlPath={}", self.control_socket.display()),
+        ]);
+        self.target.push_port_args(&mut cmd);
+        cmd.arg(self.target.ssh_destination())
+            .arg("--")
+            .arg(shell_cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Ok(cmd.spawn()?)
     }
 
     pub async fn run_remote_command(&self, shell_cmd: &str) -> Result<std::process::Output> {
@@ -1047,6 +1254,20 @@ impl Drop for SshSession {
     }
 }
 
+fn stderr_needs_interactive_auth(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("host key verification failed")
+        || lower.contains("passphrase")
+        || lower.contains("password")
+        || lower.contains("keyboard-interactive")
+        || lower.contains("authentication")
+        || lower.contains("verification")
+        || lower.contains("publickey")
+        || lower.contains("user presence")
+        || lower.contains("enter pin")
+}
+
 fn is_transport_error(err: &anyhow::Error) -> bool {
     if err.downcast_ref::<SftpStatusError>().is_some() {
         return false;
@@ -1172,9 +1393,33 @@ async fn run_sftp_actor(
             SftpCommand::UploadFile {
                 local_path,
                 remote_path,
+                progress,
                 reply,
             } => {
-                let res = channel.client.upload_file(&local_path, &remote_path).await;
+                let mut reporter = progress.map(|(tx, transport)| {
+                    let mut p = TransferProgress::new(TransferKind::Upload, transport, true);
+                    p.files_total = 1;
+                    p.bytes_total = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+                    p.current_item = local_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ProgressReporter::new(Some(tx), p)
+                });
+                let res = channel
+                    .client
+                    .upload_file_with_progress(&local_path, &remote_path, |delta| {
+                        if let Some(ref mut r) = reporter {
+                            r.add_bytes(delta);
+                        }
+                    })
+                    .await;
+                if res.is_ok()
+                    && let Some(ref mut r) = reporter
+                {
+                    r.finish_file();
+                    r.emit_now();
+                }
                 if let Err(ref e) = res
                     && is_transport_error(e)
                 {
@@ -1182,14 +1427,17 @@ async fn run_sftp_actor(
                 }
                 let _ = reply.send(res);
             }
-            SftpCommand::DownloadRecursive {
-                remote_path,
-                local_dest,
+            SftpCommand::DownloadBatch {
+                items,
+                progress,
                 reply,
             } => {
+                let mut reporter = progress.map(|(tx, kind, transport)| {
+                    ProgressReporter::new(Some(tx), TransferProgress::new(kind, transport, true))
+                });
                 let res = channel
                     .client
-                    .download_recursive(&remote_path, &local_dest)
+                    .download_batch_with_progress(&items, reporter.as_mut())
                     .await;
                 if let Err(ref e) = res
                     && is_transport_error(e)
@@ -1198,20 +1446,38 @@ async fn run_sftp_actor(
                 }
                 let _ = reply.send(res);
             }
-            SftpCommand::UploadRecursive {
-                local_path,
-                remote_dest,
+            SftpCommand::UploadBatch {
+                items,
+                progress,
                 reply,
             } => {
+                let mut reporter = progress.map(|(tx, kind, transport)| {
+                    ProgressReporter::new(Some(tx), TransferProgress::new(kind, transport, true))
+                });
                 let res = channel
                     .client
-                    .upload_recursive(&local_path, &remote_dest)
+                    .upload_batch_with_progress(&items, reporter.as_mut())
                     .await;
                 if let Err(ref e) = res
                     && is_transport_error(e)
                 {
                     let _ = try_reopen_channel(&mut channel, &reconnect_info).await;
                 }
+                let _ = reply.send(res);
+            }
+            SftpCommand::ReopenChannel { reply } => {
+                let res = match reconnect_info {
+                    Some((ref target, ref sock)) => {
+                        match SshSession::spawn_sftp_channel(target, sock).await {
+                            Ok(fresh) => {
+                                channel = fresh;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => Ok(()),
+                };
                 let _ = reply.send(res);
             }
             SftpCommand::UniqueRemotePath {
@@ -1555,6 +1821,28 @@ Host prod
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("hello world"), "'hello world'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn detects_interactive_ssh_auth_errors() {
+        assert!(stderr_needs_interactive_auth(
+            "alice@prod: Permission denied (publickey,password)."
+        ));
+        assert!(stderr_needs_interactive_auth(
+            "Host key verification failed."
+        ));
+        assert!(stderr_needs_interactive_auth(
+            "Enter passphrase for key '/home/alice/.ssh/id_ed25519':"
+        ));
+        assert!(stderr_needs_interactive_auth(
+            "Confirm user presence for key ED25519-SK"
+        ));
+        assert!(!stderr_needs_interactive_auth(
+            "ssh: Could not resolve hostname nope.invalid: Name or service not known"
+        ));
+        assert!(!stderr_needs_interactive_auth(
+            "ssh: connect to host 10.0.0.5 port 22: Connection refused"
+        ));
     }
 
     #[tokio::test]

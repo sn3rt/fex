@@ -26,11 +26,42 @@ fex.preview = {
   max_lines = 300,
   max_bytes = 262144,
   debounce_ms = 35,
+  -- Use "fex" to auto-derive syntax colors from fex.theme (hot-reloaded with palette.lua!),
+  -- or any built-in preset: "base16-ocean.dark", "dracula", "gruvbox-dark", "nord",
+  -- "onehalf-dark", "solarized-dark", "monokai-extended", "zenburn", etc.
   syntax_theme = "base16-ocean.dark",
   video_autoplay = true,
   video_fps = 15,
   video_max_width = 1280,
 }
+
+-- Optional per-token syntax color overrides (accepts "#rrggbb", named colors, or fex.theme keys).
+-- Applies on top of `fex.preview.syntax_theme` (including "fex") and hot-reloads live on save!
+-- fex.syntax = {
+--   fg = "fg",
+--   comment = "muted",
+--   keyword = "image",
+--   string = "executable",
+--   number = "pdf",
+--   constant = "pdf",
+--   func = "dir",
+--   type = "archive",
+--   variable = "fg",
+--   operator = "accent",
+--   property = "audio",
+--   macro = "error",
+--   punctuation = "muted",
+-- }
+
+-- Optional async LSP servers for Project / Edit Mode (inline diagnostics, gd, K hover, [d / ]d).
+-- Servers not installed on PATH are ignored silently.
+-- fex.lsp = {
+--   rust = { cmd = { "rust-analyzer" } },
+--   lua = { cmd = { "lua-language-server" } },
+--   nix = { cmd = { "nil" } },
+--   python = { cmd = { "pyright-langserver", "--stdio" } },
+--   typescript = { cmd = { "typescript-language-server", "--stdio" } },
+-- }
 
 -- Project / Edit Mode (Ctrl-e to toggle, Enter on text files opens built-in modal editor)
 fex.project = {
@@ -149,11 +180,27 @@ fex.on.cd(function(ev)
   local _ = ev
 end)
 
--- Mode change hook (fires on Explorer <-> Project transitions and editor mode changes).
+-- Mode-scoped built-in editor keymaps (Normal / Insert / Visual)
+-- Values may be action names ("save", "close", "next_tab", "prev_tab", "toggle_sidebar",
+-- "focus_sidebar", "undo", "redo", "clear_search"), ex commands (":wq"), or Lua functions.
+-- fex.editor_keys.normal["f2"] = "save"
+-- fex.editor_keys.normal["alt-q"] = ":wq"
+-- fex.editor_keys.normal["f5"] = function(ev)
+--   fex.notify("Editing " .. (ev.buffer and ev.buffer.name or "none"))
+-- end
+
+-- Mode change & buffer lifecycle hooks.
 -- Outside a multiplexer, `ev.in_multiplexer` is false and nothing happens unless you add logic.
 fex.on.mode_change(function(ev)
   local _ = ev
 end)
+
+-- fex.on.buf_open(function(buf)
+--   fex.notify("Opened " .. buf.name .. " (" .. buf.syntax .. ")")
+-- end)
+-- fex.on.buf_save(function(buf)
+--   fex.notify("Saved " .. buf.name)
+-- end)
 
 -- Interceptor events: return nil to carry on, or a table to override.
 fex.on.open(function(entry)

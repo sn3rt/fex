@@ -4,7 +4,7 @@ use std::path::Path;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ropey::Rope;
-use syntect::highlighting::{FontStyle, HighlightIterator, HighlightState, Highlighter};
+use syntect::highlighting::{FontStyle, HighlightIterator, HighlightState, Highlighter, Theme};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference};
 
 use crate::preview::text::{find_syntax_for_file, syntax_resources};
@@ -19,7 +19,7 @@ struct Checkpoint {
 
 pub struct BufferHighlighter {
     syntax: &'static SyntaxReference,
-    theme_name: String,
+    theme_rev: u64,
     checkpoints: Vec<Checkpoint>,
     /// Exact parser/highlighter state right after `frontier_line - 1`, so
     /// scrolling forward parses only the newly exposed 1–2 lines instead of
@@ -32,7 +32,7 @@ impl std::fmt::Debug for BufferHighlighter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BufferHighlighter")
             .field("syntax", &self.syntax.name)
-            .field("theme_name", &self.theme_name)
+            .field("theme_rev", &self.theme_rev)
             .field("checkpoints", &self.checkpoints.len())
             .field("cached_lines", &self.cache.len())
             .finish()
@@ -40,12 +40,12 @@ impl std::fmt::Debug for BufferHighlighter {
 }
 
 impl BufferHighlighter {
-    pub fn new(path: Option<&Path>, first_line: Option<&str>, theme_name: &str) -> Self {
+    pub fn new(path: Option<&Path>, first_line: Option<&str>) -> Self {
         let res = syntax_resources();
         let syntax = find_syntax_for_file(res, path, first_line);
         Self {
             syntax,
-            theme_name: theme_name.to_string(),
+            theme_rev: u64::MAX,
             checkpoints: Vec::new(),
             frontier: None,
             cache: HashMap::new(),
@@ -90,11 +90,12 @@ impl BufferHighlighter {
         rope: &Rope,
         start_line: usize,
         end_line: usize,
-        theme_name: &str,
+        theme: &Theme,
+        theme_rev: u64,
         tab_width: usize,
     ) -> Vec<Vec<Span<'static>>> {
-        if self.theme_name != theme_name {
-            self.theme_name = theme_name.to_string();
+        if self.theme_rev != theme_rev {
+            self.theme_rev = theme_rev;
             self.invalidate_all();
         }
 
@@ -113,21 +114,6 @@ impl BufferHighlighter {
         }
 
         let res = syntax_resources();
-        let Some(theme) = res
-            .theme_set
-            .themes
-            .get(&self.theme_name)
-            .or_else(|| res.theme_set.themes.get("base16-ocean.dark"))
-            .or_else(|| res.theme_set.themes.values().next())
-        else {
-            return (clamped_start..clamped_end)
-                .map(|l| {
-                    let plain = clean_line_for_display(&rope.line(l).to_string(), tab_width);
-                    vec![Span::raw(plain)]
-                })
-                .collect();
-        };
-
         let highlighter = Highlighter::new(theme);
 
         if self.checkpoints.is_empty() {
@@ -137,7 +123,6 @@ impl BufferHighlighter {
             });
         }
 
-        // Find the first uncached line in the visible window.
         let first_missing = (clamped_start..clamped_end)
             .find(|l| !self.cache.contains_key(l))
             .unwrap_or(clamped_end);
@@ -145,8 +130,6 @@ impl BufferHighlighter {
         let target_cp_idx = (first_missing / CHECKPOINT_INTERVAL).min(self.checkpoints.len() - 1);
         let cp_line = target_cp_idx * CHECKPOINT_INTERVAL;
 
-        // Resume directly from the frontier if it sits at/before `first_missing` and
-        // ahead of the nearest checkpoint (avoids re-parsing up to 31 lines on every scroll!).
         let (mut cur_line, mut parse_state, mut hl_state) =
             if let Some((f_line, ref f_cp)) = self.frontier
                 && f_line <= first_missing
@@ -211,14 +194,12 @@ impl BufferHighlighter {
                     .collect();
                 self.cache.insert(cur_line, spans);
             } else {
-                // Advance highlight state through intermediate lines without allocating spans.
                 for _ in iter {}
             }
 
             cur_line += 1;
         }
 
-        // Save exact frontier state so the next forward scroll only parses new lines.
         self.frontier = Some((
             cur_line,
             Checkpoint {
@@ -227,7 +208,6 @@ impl BufferHighlighter {
             },
         ));
 
-        // Prevent unbounded cache growth on very large files.
         if self.cache.len() > 2048 {
             self.cache
                 .retain(|&idx, _| idx + 128 >= clamped_start && idx <= clamped_end + 128);
@@ -251,6 +231,8 @@ fn clean_line_for_display(segment: &str, tab_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{SyntaxColorConfig, ThemeConfig};
+    use crate::preview::text::resolve_syntax_theme;
     use std::path::Path;
 
     #[test]
@@ -260,21 +242,24 @@ mod tests {
             src.push_str(&format!("fn func_{i}() -> usize {{ {i} }}\n"));
         }
         let mut rope = Rope::from_str(&src);
-        let mut hl = BufferHighlighter::new(Some(Path::new("demo.rs")), None, "base16-ocean.dark");
+        let theme = resolve_syntax_theme(
+            "base16-ocean.dark",
+            &ThemeConfig::default(),
+            &SyntaxColorConfig::default(),
+        );
+        let mut hl = BufferHighlighter::new(Some(Path::new("demo.rs")), None);
         assert_eq!(hl.syntax_name(), "Rust");
 
-        let _ = hl.highlight_range(&rope, 120, 150, "base16-ocean.dark", 4);
+        let _ = hl.highlight_range(&rope, 120, 150, &theme, 1, 4);
 
-        // Insert a multi-line comment start at line 70 so everything after 70 changes scope.
         let char_idx = rope.line_to_char(70);
         rope.insert(char_idx, "/* start comment\n");
         hl.invalidate_from(70);
 
-        let incremental = hl.highlight_range(&rope, 120, 140, "base16-ocean.dark", 4);
+        let incremental = hl.highlight_range(&rope, 120, 140, &theme, 1, 4);
 
-        let mut fresh_hl =
-            BufferHighlighter::new(Some(Path::new("demo.rs")), None, "base16-ocean.dark");
-        let fresh = fresh_hl.highlight_range(&rope, 120, 140, "base16-ocean.dark", 4);
+        let mut fresh_hl = BufferHighlighter::new(Some(Path::new("demo.rs")), None);
+        let fresh = fresh_hl.highlight_range(&rope, 120, 140, &theme, 1, 4);
 
         assert_eq!(incremental, fresh);
     }

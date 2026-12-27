@@ -40,6 +40,15 @@ pub enum EditorMode {
 }
 
 impl EditorMode {
+    pub fn keymap_mode_bucket(&self) -> Option<&'static str> {
+        match self {
+            Self::Normal => Some("normal"),
+            Self::Insert => Some("insert"),
+            Self::Visual { .. } => Some("visual"),
+            Self::Command(_) | Self::Search { .. } => None,
+        }
+    }
+
     pub fn lua_name(&self) -> &'static str {
         match self {
             Self::Normal => "normal",
@@ -77,6 +86,7 @@ impl Operator {
 pub enum PendingState {
     Operator(Operator),
     PrefixG(Option<Operator>),
+    Bracket { forward: bool },
     TextObject {
         op: Option<Operator>,
         inner: bool,
@@ -95,12 +105,17 @@ pub enum EditorAction {
     Error(String),
     YankOsc52(String),
     SaveCurrent(Option<PathBuf>),
+    SaveAndClose(Option<PathBuf>),
     OpenPath(PathBuf),
     OpenExternal(PathBuf),
     CloseBuffer { force: bool },
     ToggleProjectMode,
     ToggleSidebar,
     FocusSidebar,
+    GotoDefinition,
+    Hover,
+    NextDiagnostic,
+    PrevDiagnostic,
     QuitApp { force: bool },
 }
 
@@ -126,11 +141,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn from_file(
-        path: PathBuf,
-        remote: Option<RemoteBufferTarget>,
-        syntax_theme: &str,
-    ) -> Result<Self> {
+    pub fn from_file(path: PathBuf, remote: Option<RemoteBufferTarget>) -> Result<Self> {
         let bytes = match fs::read(&path) {
             Ok(b) => b,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && remote.is_none() => {
@@ -165,7 +176,7 @@ impl Buffer {
             .as_ref()
             .map(|r| r.remote_path.as_path())
             .unwrap_or(path.as_path());
-        let highlighter = BufferHighlighter::new(Some(syntax_path), first_line, syntax_theme);
+        let highlighter = BufferHighlighter::new(Some(syntax_path), first_line);
 
         Ok(Self {
             path: Some(path),
@@ -293,6 +304,9 @@ impl EditorState {
                     }
                     out.push('g');
                 }
+                PendingState::Bracket { forward } => {
+                    out.push(if forward { ']' } else { '[' });
+                }
                 PendingState::TextObject { op, inner } => {
                     if let Some(o) = op {
                         out.push_str(o.symbol());
@@ -351,12 +365,7 @@ impl EditorState {
         }
     }
 
-    pub fn open_file(
-        &mut self,
-        path: PathBuf,
-        remote: Option<RemoteBufferTarget>,
-        syntax_theme: &str,
-    ) -> Result<()> {
+    pub fn open_file(&mut self, path: PathBuf, remote: Option<RemoteBufferTarget>) -> Result<()> {
         if let Some(existing_idx) = self.buffers.iter().position(|b| match (&b.remote, &remote) {
             (Some(a), Some(c)) => a.session.id == c.session.id && a.remote_path == c.remote_path,
             (None, None) => b.path.as_deref() == Some(path.as_path()),
@@ -370,7 +379,7 @@ impl EditorState {
             return Ok(());
         }
 
-        let buf = Buffer::from_file(path, remote, syntax_theme)?;
+        let buf = Buffer::from_file(path, remote)?;
         self.buffers.push(buf);
         self.active = self.buffers.len() - 1;
         self.mode = EditorMode::Normal;
@@ -486,6 +495,24 @@ impl EditorState {
         buf.desired_col = target_col;
     }
 
+    pub fn goto_position(&mut self, line: usize, col: usize, tab_width: usize) {
+        let rows = self.viewport_rows;
+        let cols = self.viewport_cols;
+        if let Some(buf) = self.active_buffer_mut() {
+            buf.cursor = clamp_pos(&buf.rope, Pos { line, col }, false);
+            buf.desired_col = buf.cursor.col;
+            ensure_cursor_visible(
+                &buf.rope,
+                buf.cursor,
+                &mut buf.scroll_y,
+                &mut buf.scroll_x,
+                rows,
+                cols,
+                tab_width,
+            );
+        }
+    }
+
     pub fn handle_paste(&mut self, text: &str, cfg: &ProjectConfig) {
         if text.is_empty() {
             return;
@@ -538,6 +565,110 @@ impl EditorState {
                 self.recompute_search_matches();
             }
             EditorMode::Normal | EditorMode::Visual { .. } => {}
+        }
+    }
+
+    pub fn run_command(&mut self, raw: &str) -> EditorAction {
+        self.parse_command(raw.trim())
+    }
+
+    pub fn run_named_action(&mut self, name: &str, cfg: &ProjectConfig) -> EditorAction {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "save" | "write" => EditorAction::SaveCurrent(None),
+            "close" | "close_buffer" => EditorAction::CloseBuffer { force: false },
+            "close_force" | "close_buffer_force" => EditorAction::CloseBuffer { force: true },
+            "next_tab" | "next_buffer" => {
+                self.next_buffer();
+                EditorAction::None
+            }
+            "prev_tab" | "prev_buffer" => {
+                self.prev_buffer();
+                EditorAction::None
+            }
+            "toggle_sidebar" => EditorAction::ToggleSidebar,
+            "focus_sidebar" => EditorAction::FocusSidebar,
+            "toggle_project_mode" | "project_mode" => EditorAction::ToggleProjectMode,
+            "open_external" => match self.active_buffer().and_then(|b| b.path.clone()) {
+                Some(p) => EditorAction::OpenExternal(p),
+                None => EditorAction::Error("Current buffer has no path on disk".to_string()),
+            },
+            "clear_search" | "noh" | "nohlsearch" => {
+                self.search_matches.clear();
+                EditorAction::None
+            }
+            "undo" => {
+                let rows = self.viewport_rows;
+                let cols = self.viewport_cols;
+                let mut undone = false;
+                if let Some(buf) = self.active_buffer_mut()
+                    && let Some(inv) = edit::undo(
+                        &mut buf.undo_stack,
+                        &mut buf.redo_stack,
+                        &mut buf.rope,
+                        &mut buf.cursor,
+                        &mut buf.dirty,
+                    )
+                {
+                    buf.desired_col = buf.cursor.col;
+                    buf.highlighter.invalidate_from(inv);
+                    ensure_cursor_visible(
+                        &buf.rope,
+                        buf.cursor,
+                        &mut buf.scroll_y,
+                        &mut buf.scroll_x,
+                        rows,
+                        cols,
+                        cfg.tab_width,
+                    );
+                    undone = true;
+                }
+                if undone {
+                    self.recompute_search_matches();
+                    EditorAction::Status("Undone".to_string())
+                } else {
+                    EditorAction::Status("Already at oldest change".to_string())
+                }
+            }
+            "redo" => {
+                let rows = self.viewport_rows;
+                let cols = self.viewport_cols;
+                let mut redone = false;
+                if let Some(buf) = self.active_buffer_mut()
+                    && let Some(inv) = edit::redo(
+                        &mut buf.undo_stack,
+                        &mut buf.redo_stack,
+                        &mut buf.rope,
+                        &mut buf.cursor,
+                        &mut buf.dirty,
+                    )
+                {
+                    buf.desired_col = buf.cursor.col;
+                    buf.highlighter.invalidate_from(inv);
+                    ensure_cursor_visible(
+                        &buf.rope,
+                        buf.cursor,
+                        &mut buf.scroll_y,
+                        &mut buf.scroll_x,
+                        rows,
+                        cols,
+                        cfg.tab_width,
+                    );
+                    redone = true;
+                }
+                if redone {
+                    self.recompute_search_matches();
+                    EditorAction::Status("Redone".to_string())
+                } else {
+                    EditorAction::Status("Already at newest change".to_string())
+                }
+            }
+            "quit" => EditorAction::QuitApp { force: false },
+            "quit_force" => EditorAction::QuitApp { force: true },
+            "goto_definition" | "definition" => EditorAction::GotoDefinition,
+            "hover" => EditorAction::Hover,
+            "next_diagnostic" => EditorAction::NextDiagnostic,
+            "prev_diagnostic" => EditorAction::PrevDiagnostic,
+            other => EditorAction::Error(format!("unknown editor action: '{other}'")),
         }
     }
 
@@ -1251,6 +1382,18 @@ impl EditorState {
                 self.pending = Some(PendingState::PrefixG(None));
                 EditorAction::None
             }
+            KeyCode::Char('K') => {
+                self.count_prefix = None;
+                EditorAction::Hover
+            }
+            KeyCode::Char('[') => {
+                self.pending = Some(PendingState::Bracket { forward: false });
+                EditorAction::None
+            }
+            KeyCode::Char(']') => {
+                self.pending = Some(PendingState::Bracket { forward: true });
+                EditorAction::None
+            }
             KeyCode::Char('f') => {
                 self.pending = Some(PendingState::FindChar {
                     op: None,
@@ -1793,6 +1936,7 @@ impl EditorState {
                         }
                         EditorAction::None
                     }
+                    (None, KeyCode::Char('d')) => EditorAction::GotoDefinition,
                     (None, KeyCode::Char('t')) => {
                         self.next_buffer();
                         EditorAction::None
@@ -1802,6 +1946,18 @@ impl EditorState {
                         EditorAction::None
                     }
                     _ => EditorAction::None,
+                }
+            }
+            PendingState::Bracket { forward } => {
+                self.count_prefix = None;
+                if key.code == KeyCode::Char('d') {
+                    if forward {
+                        EditorAction::NextDiagnostic
+                    } else {
+                        EditorAction::PrevDiagnostic
+                    }
+                } else {
+                    EditorAction::None
                 }
             }
             PendingState::FindChar { op, forward, till } => {
@@ -2234,6 +2390,18 @@ impl EditorState {
             }
             KeyCode::Char('g') => {
                 self.pending = Some(PendingState::PrefixG(None));
+                EditorAction::None
+            }
+            KeyCode::Char('K') => {
+                self.count_prefix = None;
+                EditorAction::Hover
+            }
+            KeyCode::Char('[') => {
+                self.pending = Some(PendingState::Bracket { forward: false });
+                EditorAction::None
+            }
+            KeyCode::Char(']') => {
+                self.pending = Some(PendingState::Bracket { forward: true });
                 EditorAction::None
             }
             KeyCode::Char('f') => {
@@ -2949,24 +3117,7 @@ impl EditorState {
             "w" | "write" => EditorAction::SaveCurrent(arg.map(PathBuf::from)),
             "q" | "quit" => EditorAction::CloseBuffer { force: false },
             "q!" => EditorAction::CloseBuffer { force: true },
-            "wq" | "x" => {
-                if let Some(buf) = self.active_buffer_mut() {
-                    let target = arg.map(PathBuf::from).or_else(|| buf.path.clone());
-                    if let Some(path) = target {
-                        if buf.remote.is_some() {
-                            return EditorAction::SaveCurrent(None);
-                        }
-                        if let Err(e) = edit::write_rope_to_disk(&buf.rope, &path) {
-                            return EditorAction::Error(format!("Save failed: {e}"));
-                        }
-                        buf.path = Some(path);
-                        buf.dirty = false;
-                        return EditorAction::CloseBuffer { force: true };
-                    }
-                    return EditorAction::Error("No file name (use :w <path>)".to_string());
-                }
-                EditorAction::CloseBuffer { force: false }
-            }
+            "wq" | "x" => EditorAction::SaveAndClose(arg.map(PathBuf::from)),
             "qa" => EditorAction::QuitApp { force: false },
             "qa!" => EditorAction::QuitApp { force: true },
             "bn" | "bnext" => {
@@ -3065,7 +3216,7 @@ mod tests {
 
         let cfg = ProjectConfig::default();
         let mut ed = new_test_editor();
-        ed.open_file(file.clone(), None, "base16-ocean.dark").unwrap();
+        ed.open_file(file.clone(), None).unwrap();
         assert_eq!(ed.mode, EditorMode::Normal);
 
         ed.handle_key(key(KeyCode::Char('A')), &cfg);
@@ -3080,8 +3231,7 @@ mod tests {
 
         send_keys(&mut ed, ":wq", &cfg);
         let act = ed.handle_key(key(KeyCode::Enter), &cfg);
-        assert_eq!(act, EditorAction::CloseBuffer { force: true });
-        assert_eq!(fs::read_to_string(&file).unwrap(), "hello world\n");
+        assert_eq!(act, EditorAction::SaveAndClose(None));
     }
 
     #[test]
@@ -3091,7 +3241,7 @@ mod tests {
         fs::write(&bin, b"\x7fELF\x00\x01\x02").unwrap();
 
         let mut ed = new_test_editor();
-        assert!(ed.open_file(bin, None, "base16-ocean.dark").is_err());
+        assert!(ed.open_file(bin, None).is_err());
     }
 
     #[test]
@@ -3106,9 +3256,9 @@ mod tests {
 
         let cfg = ProjectConfig::default();
         let mut ed = new_test_editor();
-        ed.open_file(a, None, "base16-ocean.dark").unwrap();
-        ed.open_file(b, None, "base16-ocean.dark").unwrap();
-        ed.open_file(c, None, "base16-ocean.dark").unwrap();
+        ed.open_file(a, None).unwrap();
+        ed.open_file(b, None).unwrap();
+        ed.open_file(c, None).unwrap();
         assert_eq!(ed.active, 2);
 
         ed.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), &cfg);
@@ -3135,7 +3285,7 @@ mod tests {
 
         let mut ed = new_test_editor();
         ed.viewport_rows = 10;
-        ed.open_file(file, None, "base16-ocean.dark").unwrap();
+        ed.open_file(file, None).unwrap();
 
         ed.scroll_viewport(3);
         let buf = ed.active_buffer().unwrap();
@@ -3162,7 +3312,7 @@ mod tests {
 
         let cfg = ProjectConfig::default();
         let mut ed = new_test_editor();
-        ed.open_file(file, None, "base16-ocean.dark").unwrap();
+        ed.open_file(file, None).unwrap();
 
         // `ci"` replaces inside quotes cleanly.
         send_keys(&mut ed, "ci\"", &cfg);
@@ -3210,7 +3360,7 @@ mod tests {
 
         let cfg = ProjectConfig::default();
         let mut ed = new_test_editor();
-        ed.open_file(file, None, "base16-ocean.dark").unwrap();
+        ed.open_file(file, None).unwrap();
 
         // Incremental smartcase search `/beta` matches both `beta` and `Beta`.
         send_keys(&mut ed, "/beta", &cfg);

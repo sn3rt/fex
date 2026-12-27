@@ -13,7 +13,8 @@ use crate::config::{Config, DirSizeMode, PaneKind};
 use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue};
 use crate::editor::{EditorMode, EditorState, RemoteBufferTarget};
 use crate::fs_entry::{FileEntry, FileKind, SortMode, read_dir_entries, sort_entries};
-use crate::ops::Clipboard;
+use crate::lsp::EditorDiagnostic;
+use crate::ops::{Clipboard, TransferProgress};
 use crate::preview::video_player::{VideoCommand, VideoFrame, VideoFrameContent, pack_size};
 use crate::preview::{PreviewContent, PreviewRequest, PreviewResult};
 use crate::prompt::PromptState;
@@ -172,6 +173,10 @@ pub enum InputMode {
     Filter(PromptState),
     FuzzyFind(Box<FuzzyState>),
     SshConnect(Box<SshPickerState>),
+    Hover {
+        title: String,
+        content: String,
+    },
     Help,
 }
 
@@ -255,6 +260,7 @@ pub struct App {
     pub status: Option<StatusMessage>,
     pub should_quit: bool,
     pub op_in_progress: bool,
+    pub transfer: Option<TransferProgress>,
     /// Dual-mode workspace state (Explorer vs Project / Edit Mode).
     pub workspace: WorkspaceMode,
     pub project_focus: ProjectFocus,
@@ -262,6 +268,9 @@ pub struct App {
     pub project_root: Option<PathBuf>,
     pub sidebar_visible: bool,
     pub editor: EditorState,
+    pub syntax_theme: Arc<syntect::highlighting::Theme>,
+    pub syntax_theme_rev: u64,
+    pub lsp_diagnostics: HashMap<PathBuf, Vec<EditorDiagnostic>>,
     /// Where the file list, preview, and editor were last drawn, so the mouse
     /// can click-to-focus and scroll whichever pane it is over.
     pub list_area: Rect,
@@ -280,6 +289,11 @@ impl App {
         let show_hidden = config.show_hidden;
         let sort_mode = config.sort_mode;
         let sidebar_visible = config.project.show_sidebar;
+        let syntax_theme = Arc::new(crate::preview::text::resolve_syntax_theme(
+            &config.preview.syntax_theme,
+            &config.theme,
+            &config.syntax,
+        ));
         let mut app = Self {
             config,
             cwd,
@@ -311,12 +325,16 @@ impl App {
             status: None,
             should_quit: false,
             op_in_progress: false,
+            transfer: None,
             workspace: WorkspaceMode::Explorer,
             project_focus: ProjectFocus::Sidebar,
             main_pane: MainPaneKind::Preview,
             project_root: None,
             sidebar_visible,
             editor: EditorState::new(),
+            syntax_theme,
+            syntax_theme_rev: 1,
+            lsp_diagnostics: HashMap::new(),
             list_area: Rect::default(),
             list_inner_area: Rect::default(),
             parent_inner_area: Rect::default(),
@@ -404,13 +422,34 @@ impl App {
         }
     }
 
+    pub fn refresh_syntax_theme(&mut self) {
+        self.syntax_theme = Arc::new(crate::preview::text::resolve_syntax_theme(
+            &self.config.preview.syntax_theme,
+            &self.config.theme,
+            &self.config.syntax,
+        ));
+        self.syntax_theme_rev = self.syntax_theme_rev.wrapping_add(1);
+        self.editor.invalidate_all_highlights();
+    }
+
+    pub fn diagnostics_for_active_buffer(&self) -> &[EditorDiagnostic] {
+        let Some(path) = self.editor.active_buffer().and_then(|b| b.path.as_deref()) else {
+            return &[];
+        };
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.lsp_diagnostics
+            .get(&canon)
+            .or_else(|| self.lsp_diagnostics.get(path))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn open_file_in_editor(
         &mut self,
         local_path: PathBuf,
         remote: Option<RemoteBufferTarget>,
     ) -> Result<()> {
-        let syntax_theme = self.config.preview.syntax_theme.clone();
-        self.editor.open_file(local_path.clone(), remote, &syntax_theme)?;
+        self.editor.open_file(local_path.clone(), remote)?;
         if self.workspace == WorkspaceMode::Explorer {
             let root = local_path
                 .parent()
@@ -1072,8 +1111,15 @@ impl App {
         }
     }
 
+    pub fn apply_transfer_progress(&mut self, progress: TransferProgress) {
+        if self.op_in_progress {
+            self.transfer = Some(progress);
+        }
+    }
+
     pub fn apply_task_result(&mut self, res: TaskResult) -> bool {
         self.op_in_progress = false;
+        self.transfer = None;
         match res {
             TaskResult::Ok {
                 message,

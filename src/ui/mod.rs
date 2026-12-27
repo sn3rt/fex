@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use ratatui::Frame;
@@ -19,9 +20,11 @@ use crate::config::{
 };
 use crate::editor::EditorMode;
 use crate::editor::motion::{display_col, ensure_cursor_visible, line_char_len};
+use crate::lsp::{DiagSeverity, EditorDiagnostic};
 use crate::fs_entry::{
     FileEntry, FileKind, abbreviate_home, format_permissions, format_size, format_time,
 };
+use crate::ops::TransferProgress;
 use crate::preview::PreviewContent;
 use crate::preview::media::format_duration;
 use crate::preview::video_player::{KittyVideoWidget, VideoFrameContent, pack_size};
@@ -177,6 +180,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
 
     let theme = app.config.theme.clone();
     let modal_border = modal_border_type(app.config.ui.effective_modal_borders());
+    if let Some(ref tr) = app.transfer {
+        render_transfer_toast(frame, panes_area, tr, &theme, modal_border);
+    }
     match &app.mode {
         InputMode::Normal | InputMode::Filter(_) => {}
         InputMode::ConfirmDelete {
@@ -191,6 +197,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, bar_eval: Option<&BarEvaluator>) -
         }
         InputMode::FuzzyFind(state) => render_fuzzy_modal(frame, state, &theme, modal_border),
         InputMode::SshConnect(state) => render_ssh_modal(frame, state, &theme, modal_border),
+        InputMode::Hover { title, content } => {
+            render_hover_modal(frame, title, content, &theme, modal_border)
+        }
         InputMode::Help => render_help_modal(frame, &theme, modal_border),
     }
 
@@ -482,13 +491,32 @@ fn render_editor_pane(
             cur_x = cur_x.saturating_add(1);
         }
 
-        // Reserve right-side cursor/pending info if there's room.
+        // Reserve right-side cursor/diagnostics/pending info if there's room.
+        let diags_for_bar = app.diagnostics_for_active_buffer();
+        let err_count = diags_for_bar
+            .iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .count();
+        let warn_count = diags_for_bar
+            .iter()
+            .filter(|d| d.severity == DiagSeverity::Warning)
+            .count();
+        let diag_part = match (err_count, warn_count) {
+            (0, 0) => String::new(),
+            (e, 0) => format!("E:{e}  "),
+            (0, w) => format!("W:{w}  "),
+            (e, w) => format!("E:{e} W:{w}  "),
+        };
         let pending = app.editor.pending_display();
         let right_info = if let Some(buf) = app.editor.active_buffer() {
             if pending.is_empty() {
-                format!(" Ln {}, Col {} ", buf.cursor.line + 1, buf.cursor.col + 1)
+                format!(" {diag_part}Ln {}, Col {} ", buf.cursor.line + 1, buf.cursor.col + 1)
             } else {
-                format!(" [{pending}]  Ln {}, Col {} ", buf.cursor.line + 1, buf.cursor.col + 1)
+                format!(
+                    " {diag_part}[{pending}]  Ln {}, Col {} ",
+                    buf.cursor.line + 1,
+                    buf.cursor.col + 1
+                )
             }
         } else {
             String::new()
@@ -563,7 +591,9 @@ fn render_editor_pane(
 
     let line_numbers = app.config.project.line_numbers;
     let tab_width = app.config.project.tab_width;
-    let syntax_theme = app.config.preview.syntax_theme.clone();
+    let syntax_theme = Arc::clone(&app.syntax_theme);
+    let syntax_theme_rev = app.syntax_theme_rev;
+    let diags: Vec<EditorDiagnostic> = app.diagnostics_for_active_buffer().to_vec();
     let theme = app.config.theme.clone();
 
     let total_lines = app
@@ -611,9 +641,14 @@ fn render_editor_pane(
 
     let start_line = buf.scroll_y;
     let end_line = (start_line + viewport_rows).min(buf.rope.len_lines());
-    let highlighted =
-        buf.highlighter
-            .highlight_range(&buf.rope, start_line, end_line, &syntax_theme, tab_width);
+    let highlighted = buf.highlighter.highlight_range(
+        &buf.rope,
+        start_line,
+        end_line,
+        &syntax_theme,
+        syntax_theme_rev,
+        tab_width,
+    );
 
     let cursor_line = buf.cursor.line;
     let scroll_x = buf.scroll_x;
@@ -634,6 +669,10 @@ fn render_editor_pane(
         }
 
         let is_cur_line = line_idx == cursor_line;
+        let line_diag = diags
+            .iter()
+            .filter(|d| d.line == line_idx)
+            .min_by_key(|d| d.severity);
         let mut row_spans: Vec<Span<'static>> = Vec::new();
 
         if gutter_w > 0 {
@@ -655,10 +694,29 @@ fn render_editor_pane(
             } else {
                 Style::default().fg(theme.muted)
             };
-            row_spans.push(Span::styled(
-                format!(" {num:>width$} ", width = num_digits),
-                g_style,
-            ));
+            if let Some(d) = line_diag {
+                let sign_color = match d.severity {
+                    DiagSeverity::Error => theme.error,
+                    DiagSeverity::Warning => theme.warning,
+                    DiagSeverity::Info => theme.accent,
+                    DiagSeverity::Hint => theme.muted,
+                };
+                row_spans.push(Span::styled(
+                    d.severity.sign(),
+                    Style::default()
+                        .fg(sign_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                row_spans.push(Span::styled(
+                    format!("{num:>width$} ", width = num_digits),
+                    g_style,
+                ));
+            } else {
+                row_spans.push(Span::styled(
+                    format!(" {num:>width$} ", width = num_digits),
+                    g_style,
+                ));
+            }
         }
 
         // Compute display-cell overlay intervals for visual selection & search matches.
@@ -698,7 +756,7 @@ fn render_editor_pane(
             .collect();
 
         let hl_spans = highlighted.get(row).cloned().unwrap_or_default();
-        let clipped = if visual_cells.is_some() || !line_matches.is_empty() {
+        let mut clipped = if visual_cells.is_some() || !line_matches.is_empty() {
             slice_and_overlay_spans(
                 &hl_spans,
                 scroll_x,
@@ -711,24 +769,49 @@ fn render_editor_pane(
         } else {
             let base = slice_spans_horizontal(&hl_spans, scroll_x, text_cols);
             if is_cur_line && focused {
-                let mut used_w = 0usize;
                 let mut tinted = Vec::with_capacity(base.len() + 1);
                 for mut s in base {
-                    used_w += s.content.width();
                     s.style = s.style.bg(theme.selected_bg);
                     tinted.push(s);
-                }
-                if used_w < text_cols {
-                    tinted.push(Span::styled(
-                        " ".repeat(text_cols - used_w),
-                        Style::default().bg(theme.selected_bg),
-                    ));
                 }
                 tinted
             } else {
                 base
             }
         };
+
+        // Append compact inline LSP diagnostic virtual text if room remains on the row.
+        let mut used_w = spans_width(&clipped);
+        if let Some(d) = line_diag
+            && !d.message.is_empty()
+            && visual_cells.is_none()
+            && used_w + 6 < text_cols
+        {
+            let avail = text_cols.saturating_sub(used_w);
+            let msg = format!("  ● {}", d.message);
+            let fitted = truncate_right(&msg, avail);
+            let diag_color = match d.severity {
+                DiagSeverity::Error => theme.error,
+                DiagSeverity::Warning => theme.warning,
+                DiagSeverity::Info => theme.accent,
+                DiagSeverity::Hint => theme.muted,
+            };
+            let mut style = Style::default()
+                .fg(diag_color)
+                .add_modifier(Modifier::ITALIC);
+            if is_cur_line && focused {
+                style = style.bg(theme.selected_bg);
+            }
+            used_w += fitted.width();
+            clipped.push(Span::styled(fitted, style));
+        }
+
+        if is_cur_line && focused && visual_cells.is_none() && used_w < text_cols {
+            clipped.push(Span::styled(
+                " ".repeat(text_cols - used_w),
+                Style::default().bg(theme.selected_bg),
+            ));
+        }
         row_spans.extend(clipped);
 
         rendered_lines.push(Line::from(row_spans));
@@ -1038,6 +1121,7 @@ fn render_configured_bar(
         index: app.selected_index(),
         marked_count: app.marked.len(),
         busy: app.op_in_progress,
+        transfer: app.transfer.as_ref(),
         clipboard_mode: app
             .clipboard
             .as_ref()
@@ -1266,7 +1350,14 @@ fn render_bar_widget<'a>(widget: BarWidget, app: &App) -> Vec<Span<'a>> {
             Style::default().fg(theme.accent),
         )],
         BarWidget::Status => {
-            if app.op_in_progress {
+            if let Some(ref tr) = app.transfer {
+                vec![Span::styled(
+                    tr.compact_status(),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                )]
+            } else if app.op_in_progress {
                 vec![Span::styled(
                     "Working...",
                     Style::default()
@@ -2219,7 +2310,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         render_project_status_bar(frame, area, app);
         return;
     }
-    let left_span = if app.op_in_progress {
+    let left_span = if let Some(ref tr) = app.transfer {
+        Span::styled(
+            format!(" {}", tr.compact_status()),
+            Style::default()
+                .fg(app.config.theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.op_in_progress {
         Span::styled(
             " Working...",
             Style::default()
@@ -2257,10 +2355,19 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let right_text = format!("{marked_part}{idx_part}  / filter  ? help  q quit ");
-    let pad = (area.width as usize).saturating_sub(left_span.content.width() + right_text.width());
+    let left_budget = (area.width as usize).saturating_sub(right_text.width());
+    let fitted_left = if left_span.content.width() > left_budget {
+        Span::styled(
+            truncate_right(&left_span.content, left_budget),
+            left_span.style,
+        )
+    } else {
+        left_span
+    };
+    let pad = (area.width as usize).saturating_sub(fitted_left.content.width() + right_text.width());
 
     let line = Line::from(vec![
-        left_span,
+        fitted_left,
         Span::raw(" ".repeat(pad)),
         Span::styled(right_text, Style::default().fg(app.config.theme.muted)),
     ]);
@@ -2294,7 +2401,14 @@ fn render_project_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             .add_modifier(Modifier::BOLD),
     )];
 
-    if app.op_in_progress {
+    if let Some(ref tr) = app.transfer {
+        left_spans.push(Span::styled(
+            format!(" {}", tr.compact_status()),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if app.op_in_progress {
         left_spans.push(Span::styled(
             " Working...",
             Style::default()
@@ -2359,14 +2473,147 @@ fn render_project_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let right_text = format!(
         "{pending_part}{search_part}{pos_part}Tab/Ctrl-w focus  Ctrl-b sidebar  Ctrl-e explorer  :q close "
     );
-    let left_w = spans_width(&left_spans);
+    let left_budget = (area.width as usize).saturating_sub(right_text.width());
+    let mut clipped_left = clip_spans(left_spans, left_budget);
+    let left_w = spans_width(&clipped_left);
     let pad = (area.width as usize).saturating_sub(left_w + right_text.width());
 
-    left_spans.push(Span::raw(" ".repeat(pad)));
-    left_spans.push(Span::styled(right_text, Style::default().fg(theme.muted)));
+    clipped_left.push(Span::raw(" ".repeat(pad)));
+    clipped_left.push(Span::styled(right_text, Style::default().fg(theme.muted)));
 
-    let bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme.header_bg));
+    let bar = Paragraph::new(Line::from(clipped_left)).style(Style::default().bg(theme.header_bg));
     frame.render_widget(bar, area);
+}
+
+fn render_transfer_toast(
+    frame: &mut Frame,
+    panes_area: Rect,
+    tr: &TransferProgress,
+    theme: &ThemeConfig,
+    border_type: BorderType,
+) {
+    if panes_area.width < 34 || panes_area.height < 6 {
+        return;
+    }
+    let width = panes_area.width.saturating_sub(2).min(56);
+    let height = 5u16;
+    let x = panes_area.x + panes_area.width.saturating_sub(width + 1);
+    let y = panes_area.y + panes_area.height.saturating_sub(height);
+    let area = Rect::new(x, y, width, height);
+
+    frame.render_widget(Clear, area);
+
+    let border_color = if tr.is_ssh {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_right(&tr.title(), width.saturating_sub(2) as usize),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 3 {
+        return;
+    }
+
+    let inner_w = inner.width as usize;
+
+    let line0 = if tr.scanning {
+        let scan_info = if tr.files_total > 0 || tr.bytes_total > 0 {
+            format!(
+                " Scanning... {} files ({})",
+                tr.files_total,
+                format_size(tr.bytes_total)
+            )
+        } else {
+            " Scanning...".to_string()
+        };
+        Line::from(Span::styled(
+            truncate_right(&scan_info, inner_w),
+            Style::default().fg(theme.warning),
+        ))
+    } else {
+        let pct = tr.percent().unwrap_or(0);
+        let pct_label = format!(" {:>3}% ", pct);
+        let bar_w = inner_w.saturating_sub(1 + pct_label.width());
+        let filled = ((bar_w as u64 * u64::from(pct)) / 100) as usize;
+        let empty = bar_w.saturating_sub(filled);
+        let bar_color = if tr.is_ssh {
+            theme.warning
+        } else {
+            theme.success
+        };
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("█".repeat(filled), Style::default().fg(bar_color)),
+            Span::styled("░".repeat(empty), Style::default().fg(theme.muted)),
+            Span::styled(
+                pct_label,
+                Style::default()
+                    .fg(theme.fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    };
+
+    let left_metrics = if tr.bytes_total > 0 {
+        let mut s = format!(
+            " {} / {}",
+            format_size(tr.bytes_done.min(tr.bytes_total)),
+            format_size(tr.bytes_total)
+        );
+        if let Some(bps) = tr.bytes_per_sec() {
+            s.push_str(&format!("  ({}/s)", format_size(bps)));
+        }
+        s
+    } else if tr.files_total > 0 {
+        format!(
+            " {} / {} items",
+            tr.files_done.min(tr.files_total),
+            tr.files_total
+        )
+    } else {
+        " Preparing...".to_string()
+    };
+    let right_metrics = if tr.files_total > 1 && tr.bytes_total > 0 {
+        format!(
+            "{}/{} files ",
+            tr.files_done.min(tr.files_total),
+            tr.files_total
+        )
+    } else {
+        String::new()
+    };
+    let left_budget = inner_w.saturating_sub(right_metrics.width());
+    let fitted_left = truncate_right(&left_metrics, left_budget);
+    let pad = inner_w.saturating_sub(fitted_left.width() + right_metrics.width());
+    let line1 = Line::from(vec![
+        Span::styled(fitted_left, Style::default().fg(theme.fg)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right_metrics, Style::default().fg(theme.muted)),
+    ]);
+
+    let item_text = if tr.current_item.is_empty() {
+        " ".to_string()
+    } else {
+        format!(" → {}", tr.current_item)
+    };
+    let line2 = Line::from(Span::styled(
+        truncate_left(&item_text, inner_w),
+        Style::default().fg(theme.muted),
+    ));
+
+    frame.render_widget(Paragraph::new(vec![line0, line1, line2]), inner);
 }
 
 fn render_confirm_delete(
@@ -2802,6 +3049,51 @@ fn render_ssh_modal(
     frame.render_widget(footer, chunks[2]);
 }
 
+fn render_hover_modal(
+    frame: &mut Frame,
+    title: &str,
+    content: &str,
+    theme: &ThemeConfig,
+    border_type: BorderType,
+) {
+    let area = centered_rect(72, 60, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .title(format!(" {title} "))
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg).fg(theme.fg));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    let body_lines: Vec<Line> = content
+        .lines()
+        .map(|l| Line::from(format!(" {l}")))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(body_lines).wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            " [Esc / q / K] Close",
+            Style::default().fg(theme.muted),
+        )),
+        chunks[1],
+    );
+}
+
 fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: BorderType) {
     let area = centered_rect(72, 82, frame.area());
     frame.render_widget(Clear, area);
@@ -2817,6 +3109,7 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: Border
         ("gt / gT / Alt-1..9", "Switch open editor tabs (or Alt-Left/Right, click tab)"),
         ("Editor: d/c/y + obj", "Composable ops: ciw, di\", da(, dt), >>, <<, D, C, J"),
         ("Editor: v / V  /  /", "Visual char/line select; / ? n N * search; y/p OS clip"),
+        ("Editor: gd / K / [d]d", "LSP go-to-definition, hover docs, prev/next diagnostic"),
         ("g / G", "Jump to top / bottom"),
         ("Ctrl-d / Ctrl-u", "Scroll half-page down / up"),
         ("~", "Jump to home directory"),
@@ -3179,5 +3472,67 @@ mod tests {
             })
             .unwrap();
         assert!(app.preview_area.x < app.list_area.x);
+    }
+
+    #[test]
+    fn renders_transfer_progress_status_and_toast_without_panic() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("video.mkv"), "hello").unwrap();
+
+        let mut app = App::new(dir.path().to_path_buf(), crate::config::Config::default()).unwrap();
+        app.op_in_progress = true;
+        let mut tr = crate::ops::TransferProgress::new(
+            crate::ops::TransferKind::Upload,
+            "SSH → prod",
+            true,
+        );
+        tr.files_total = 4;
+        tr.files_done = 2;
+        tr.bytes_total = 10 * 1024 * 1024;
+        tr.bytes_done = 5 * 1024 * 1024;
+        tr.current_item = "video.mkv".to_string();
+        app.apply_transfer_progress(tr);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let buf_str: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_str.contains("Uploading (SSH → prod)"));
+        assert!(buf_str.contains("50%"));
+        assert!(buf_str.contains("video.mkv"));
+
+        // Local scanning state also renders cleanly.
+        let mut scan_tr = crate::ops::TransferProgress::new(
+            crate::ops::TransferKind::Copy,
+            "Local",
+            false,
+        );
+        scan_tr.scanning = true;
+        scan_tr.files_total = 12;
+        scan_tr.bytes_total = 4096;
+        app.apply_transfer_progress(scan_tr);
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let scan_str: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(scan_str.contains("Copying (Local)"));
+        assert!(scan_str.contains("Scanning"));
     }
 }

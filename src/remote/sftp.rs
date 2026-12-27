@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::ops::ProgressReporter;
+
 const SFTP_VERSION: u32 = 3;
 const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
@@ -448,14 +450,16 @@ impl SftpClient {
             .await
     }
 
-    pub async fn download_file_cancellable<F>(
+    pub async fn download_file_with_progress<F, P>(
         &mut self,
         remote_path: &str,
         local_path: &Path,
         is_cancelled: F,
+        mut on_bytes: P,
     ) -> Result<u64>
     where
         F: Fn() -> bool,
+        P: FnMut(u64),
     {
         if let Some(parent) = local_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -474,7 +478,9 @@ impl SftpClient {
                 {
                     Some(chunk) if !chunk.is_empty() => {
                         file.write_all(&chunk).await?;
-                        total += chunk.len() as u64;
+                        let n = chunk.len() as u64;
+                        total += n;
+                        on_bytes(n);
                     }
                     _ => break,
                 }
@@ -491,12 +497,34 @@ impl SftpClient {
         Ok(total)
     }
 
+    pub async fn download_file_cancellable<F>(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        is_cancelled: F,
+    ) -> Result<u64>
+    where
+        F: Fn() -> bool,
+    {
+        self.download_file_with_progress(remote_path, local_path, is_cancelled, |_| {})
+            .await
+    }
+
+    #[cfg(test)]
     pub async fn download_file(&mut self, remote_path: &str, local_path: &Path) -> Result<u64> {
         self.download_file_cancellable(remote_path, local_path, || false)
             .await
     }
 
-    pub async fn upload_file(&mut self, local_path: &Path, remote_path: &str) -> Result<u64> {
+    pub async fn upload_file_with_progress<P>(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        mut on_bytes: P,
+    ) -> Result<u64>
+    where
+        P: FnMut(u64),
+    {
         let mut file = tokio::fs::File::open(local_path).await?;
         let handle = self
             .open_file(remote_path, SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC)
@@ -511,6 +539,7 @@ impl SftpClient {
                 }
                 self.write_chunk(&handle, total, &buf[..n]).await?;
                 total += n as u64;
+                on_bytes(n as u64);
             }
             Ok(())
         }
@@ -518,6 +547,12 @@ impl SftpClient {
         let _ = self.close_handle(&handle).await;
         res?;
         Ok(total)
+    }
+
+    #[cfg(test)]
+    pub async fn upload_file(&mut self, local_path: &Path, remote_path: &str) -> Result<u64> {
+        self.upload_file_with_progress(local_path, remote_path, |_| {})
+            .await
     }
 
     pub async fn touch_empty(&mut self, remote_path: &str) -> Result<()> {
@@ -603,67 +638,303 @@ impl SftpClient {
         Ok(())
     }
 
-    /// Downloads a remote file or directory tree into `local_dest`.
-    pub async fn download_recursive(&mut self, remote_root: &str, local_dest: &Path) -> Result<()> {
-        let attrs = self.lstat(remote_root).await?;
-        if !attrs.is_dir() || attrs.is_symlink() {
-            self.download_file(remote_root, local_dest).await?;
-            return Ok(());
+    /// Downloads a batch of remote files/directories into their local destinations,
+    /// scanning sizes first so `reporter` receives accurate overall byte & file progress.
+    pub async fn download_batch_with_progress(
+        &mut self,
+        items: &[(String, PathBuf)],
+        mut reporter: Option<&mut ProgressReporter>,
+    ) -> Result<()> {
+        enum DownloadOp {
+            Mkdir(PathBuf),
+            Symlink {
+                remote_path: String,
+                local_path: PathBuf,
+                display_name: String,
+            },
+            File {
+                remote_path: String,
+                local_path: PathBuf,
+                display_name: String,
+            },
         }
 
-        let mut stack: Vec<(String, PathBuf)> =
-            vec![(remote_root.to_string(), local_dest.to_path_buf())];
-        while let Some((r_dir, l_dir)) = stack.pop() {
-            tokio::fs::create_dir_all(&l_dir).await?;
-            let entries = self.readdir(&r_dir).await?;
-            for entry in entries {
-                let r_child = join_remote_path(&r_dir, &entry.name);
-                let l_child = l_dir.join(&entry.name);
-                if entry.attrs.is_symlink() {
-                    if let Ok(target) = self.readlink(&r_child).await {
-                        let _ = std::os::unix::fs::symlink(target, &l_child);
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = true;
+            r.emit_now();
+        }
+
+        let mut plan: Vec<DownloadOp> = Vec::new();
+        let mut files_total = 0usize;
+        let mut bytes_total = 0u64;
+
+        for (remote_root, local_dest) in items {
+            let attrs = self.lstat(remote_root).await?;
+            let root_name = Path::new(remote_root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| remote_root.clone());
+
+            if attrs.is_symlink() {
+                plan.push(DownloadOp::Symlink {
+                    remote_path: remote_root.clone(),
+                    local_path: local_dest.clone(),
+                    display_name: root_name,
+                });
+                files_total += 1;
+            } else if !attrs.is_dir() {
+                plan.push(DownloadOp::File {
+                    remote_path: remote_root.clone(),
+                    local_path: local_dest.clone(),
+                    display_name: root_name,
+                });
+                files_total += 1;
+                bytes_total = bytes_total.saturating_add(attrs.size.unwrap_or(0));
+            } else {
+                let mut stack: Vec<(String, PathBuf)> =
+                    vec![(remote_root.clone(), local_dest.clone())];
+                while let Some((r_dir, l_dir)) = stack.pop() {
+                    plan.push(DownloadOp::Mkdir(l_dir.clone()));
+                    let entries = self.readdir(&r_dir).await?;
+                    for entry in entries {
+                        let r_child = join_remote_path(&r_dir, &entry.name);
+                        let l_child = l_dir.join(&entry.name);
+                        if entry.attrs.is_symlink() {
+                            plan.push(DownloadOp::Symlink {
+                                remote_path: r_child,
+                                local_path: l_child,
+                                display_name: entry.name,
+                            });
+                            files_total += 1;
+                        } else if entry.attrs.is_dir() {
+                            stack.push((r_child, l_child));
+                        } else {
+                            plan.push(DownloadOp::File {
+                                remote_path: r_child,
+                                local_path: l_child,
+                                display_name: entry.name,
+                            });
+                            files_total += 1;
+                            bytes_total = bytes_total.saturating_add(entry.attrs.size.unwrap_or(0));
+                        }
+                        if let Some(ref mut r) = reporter {
+                            r.progress.files_total = files_total;
+                            r.progress.bytes_total = bytes_total;
+                            r.emit_throttled();
+                        }
                     }
-                } else if entry.attrs.is_dir() {
-                    stack.push((r_child, l_child));
-                } else {
-                    self.download_file(&r_child, &l_child).await?;
                 }
             }
+            if let Some(ref mut r) = reporter {
+                r.progress.files_total = files_total;
+                r.progress.bytes_total = bytes_total;
+                r.emit_throttled();
+            }
+        }
+
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = false;
+            r.progress.files_total = files_total;
+            r.progress.bytes_total = bytes_total;
+            r.emit_now();
+        }
+
+        for op in plan {
+            match op {
+                DownloadOp::Mkdir(dir) => {
+                    tokio::fs::create_dir_all(&dir).await?;
+                }
+                DownloadOp::Symlink {
+                    remote_path,
+                    local_path,
+                    display_name,
+                } => {
+                    if let Some(ref mut r) = reporter {
+                        r.set_current_item(display_name);
+                    }
+                    if let Ok(target) = self.readlink(&remote_path).await {
+                        let _ = std::os::unix::fs::symlink(target, &local_path);
+                    }
+                    if let Some(ref mut r) = reporter {
+                        r.finish_file();
+                    }
+                }
+                DownloadOp::File {
+                    remote_path,
+                    local_path,
+                    display_name,
+                } => {
+                    if let Some(ref mut r) = reporter {
+                        r.set_current_item(display_name);
+                    }
+                    self.download_file_with_progress(
+                        &remote_path,
+                        &local_path,
+                        || false,
+                        |delta| {
+                            if let Some(ref mut r) = reporter {
+                                r.add_bytes(delta);
+                            }
+                        },
+                    )
+                    .await?;
+                    if let Some(ref mut r) = reporter {
+                        r.finish_file();
+                    }
+                }
+            }
+        }
+        if let Some(ref mut r) = reporter {
+            r.emit_now();
         }
         Ok(())
     }
 
-    /// Uploads a local file or directory tree into `remote_dest`.
-    pub async fn upload_recursive(&mut self, local_root: &Path, remote_dest: &str) -> Result<()> {
-        let meta = std::fs::symlink_metadata(local_root)?;
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(local_root)?;
-            return self.symlink(&target.to_string_lossy(), remote_dest).await;
-        }
-        if !meta.is_dir() {
-            self.upload_file(local_root, remote_dest).await?;
-            return Ok(());
+    /// Uploads a batch of local files/directories into their remote destinations,
+    /// scanning sizes first so `reporter` receives accurate overall byte & file progress.
+    pub async fn upload_batch_with_progress(
+        &mut self,
+        items: &[(PathBuf, String)],
+        mut reporter: Option<&mut ProgressReporter>,
+    ) -> Result<()> {
+        enum UploadOp {
+            Mkdir(String),
+            Symlink {
+                target: String,
+                remote_path: String,
+                display_name: String,
+            },
+            File {
+                local_path: PathBuf,
+                remote_path: String,
+                display_name: String,
+            },
         }
 
-        let mut stack: Vec<(PathBuf, String)> =
-            vec![(local_root.to_path_buf(), remote_dest.to_string())];
-        while let Some((l_dir, r_dir)) = stack.pop() {
-            let _ = self.mkdir(&r_dir).await;
-            for item in std::fs::read_dir(&l_dir)? {
-                let entry = item?;
-                let l_child = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let r_child = join_remote_path(&r_dir, &name);
-                let cmeta = std::fs::symlink_metadata(&l_child)?;
-                if cmeta.file_type().is_symlink() {
-                    let target = std::fs::read_link(&l_child)?;
-                    let _ = self.symlink(&target.to_string_lossy(), &r_child).await;
-                } else if cmeta.is_dir() {
-                    stack.push((l_child, r_child));
-                } else {
-                    self.upload_file(&l_child, &r_child).await?;
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = true;
+            r.emit_now();
+        }
+
+        let mut plan: Vec<UploadOp> = Vec::new();
+        let mut files_total = 0usize;
+        let mut bytes_total = 0u64;
+
+        for (local_root, remote_dest) in items {
+            let meta = std::fs::symlink_metadata(local_root)?;
+            let root_name = local_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| local_root.display().to_string());
+
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(local_root)?;
+                plan.push(UploadOp::Symlink {
+                    target: target.to_string_lossy().into_owned(),
+                    remote_path: remote_dest.clone(),
+                    display_name: root_name,
+                });
+                files_total += 1;
+            } else if !meta.is_dir() {
+                plan.push(UploadOp::File {
+                    local_path: local_root.clone(),
+                    remote_path: remote_dest.clone(),
+                    display_name: root_name,
+                });
+                files_total += 1;
+                bytes_total = bytes_total.saturating_add(meta.len());
+            } else {
+                let mut stack: Vec<(PathBuf, String)> =
+                    vec![(local_root.clone(), remote_dest.clone())];
+                while let Some((l_dir, r_dir)) = stack.pop() {
+                    plan.push(UploadOp::Mkdir(r_dir.clone()));
+                    for item in std::fs::read_dir(&l_dir)? {
+                        let entry = item?;
+                        let l_child = entry.path();
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let r_child = join_remote_path(&r_dir, &name);
+                        let cmeta = std::fs::symlink_metadata(&l_child)?;
+                        if cmeta.file_type().is_symlink() {
+                            let target = std::fs::read_link(&l_child)?;
+                            plan.push(UploadOp::Symlink {
+                                target: target.to_string_lossy().into_owned(),
+                                remote_path: r_child,
+                                display_name: name,
+                            });
+                            files_total += 1;
+                        } else if cmeta.is_dir() {
+                            stack.push((l_child, r_child));
+                        } else {
+                            plan.push(UploadOp::File {
+                                local_path: l_child,
+                                remote_path: r_child,
+                                display_name: name,
+                            });
+                            files_total += 1;
+                            bytes_total = bytes_total.saturating_add(cmeta.len());
+                        }
+                        if let Some(ref mut r) = reporter {
+                            r.progress.files_total = files_total;
+                            r.progress.bytes_total = bytes_total;
+                            r.emit_throttled();
+                        }
+                    }
                 }
             }
+            if let Some(ref mut r) = reporter {
+                r.progress.files_total = files_total;
+                r.progress.bytes_total = bytes_total;
+                r.emit_throttled();
+            }
+        }
+
+        if let Some(ref mut r) = reporter {
+            r.progress.scanning = false;
+            r.progress.files_total = files_total;
+            r.progress.bytes_total = bytes_total;
+            r.emit_now();
+        }
+
+        for op in plan {
+            match op {
+                UploadOp::Mkdir(r_dir) => {
+                    let _ = self.mkdir(&r_dir).await;
+                }
+                UploadOp::Symlink {
+                    target,
+                    remote_path,
+                    display_name,
+                } => {
+                    if let Some(ref mut r) = reporter {
+                        r.set_current_item(display_name);
+                    }
+                    let _ = self.symlink(&target, &remote_path).await;
+                    if let Some(ref mut r) = reporter {
+                        r.finish_file();
+                    }
+                }
+                UploadOp::File {
+                    local_path,
+                    remote_path,
+                    display_name,
+                } => {
+                    if let Some(ref mut r) = reporter {
+                        r.set_current_item(display_name);
+                    }
+                    self.upload_file_with_progress(&local_path, &remote_path, |delta| {
+                        if let Some(ref mut r) = reporter {
+                            r.add_bytes(delta);
+                        }
+                    })
+                    .await?;
+                    if let Some(ref mut r) = reporter {
+                        r.finish_file();
+                    }
+                }
+            }
+        }
+        if let Some(ref mut r) = reporter {
+            r.emit_now();
         }
         Ok(())
     }

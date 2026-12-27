@@ -6,6 +6,7 @@ mod drop;
 mod editor;
 mod fs_entry;
 mod input;
+mod lsp;
 mod ops;
 mod preview;
 mod prompt;
@@ -43,7 +44,10 @@ use crate::app::{
     App, FuzzyState, InputMode, MainPaneKind, ProjectFocus, PromptKind, RemoteDirResult,
     SshPickerEntry, SshPickerState, TaskResult, WorkspaceMode,
 };
-use crate::config::lua_runtime::{KeyHookOutcome, LuaHostCommand, LuaRuntime, OpenHookOutcome};
+use crate::config::lua_runtime::{
+    EditorBufferInfo, EditorKeyHookOutcome, KeyHookOutcome, LuaHostCommand, LuaRuntime,
+    OpenHookOutcome,
+};
 use crate::config::{
     CliOverrides, Config, DropAction, PaneKind, SshEditMode, parse_sort_mode,
     resolve_default_editor, resolve_default_opener,
@@ -52,7 +56,8 @@ use crate::dir_size::{DirSizeRequest, DirSizeUpdate, DirSizeValue, spawn_dir_siz
 use crate::editor::{EditorAction, EditorMode, RemoteBufferTarget};
 use crate::fs_entry::{FileEntry, FileKind};
 use crate::input::{Action, map_key_event, map_mouse_event};
-use crate::ops::{Clipboard, ClipboardOrigin};
+use crate::lsp::{LspEvent, LspManager};
+use crate::ops::{Clipboard, ClipboardOrigin, TransferKind, TransferProgress};
 use crate::preview::spawn_preview_worker;
 use crate::preview::video_player::{VideoCommand, kitty_delete_video_seq, spawn_video_player};
 use crate::prompt::PromptState;
@@ -62,6 +67,7 @@ use crate::watcher::{ConfigWatcher, DirWatcher};
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
 const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const LSP_CHANGE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -376,12 +382,63 @@ enum RemoteFileReady {
     Err(String),
 }
 
+enum PendingTransfer {
+    Paste {
+        clip: Clipboard,
+        dest_dir: PathBuf,
+        dst_remote: Option<Arc<SshSession>>,
+    },
+    Drop {
+        sources: Vec<PathBuf>,
+        kind: DropTransferKind,
+        dest_dir: PathBuf,
+        dst_remote: Option<Arc<SshSession>>,
+    },
+}
+
+impl PendingTransfer {
+    fn involved_sessions(&self) -> Vec<Arc<SshSession>> {
+        let mut sessions: Vec<Arc<SshSession>> = Vec::new();
+        match self {
+            Self::Paste {
+                clip, dst_remote, ..
+            } => {
+                if let ClipboardOrigin::Remote(ref src) = clip.origin {
+                    sessions.push(Arc::clone(src));
+                }
+                if let Some(dst) = dst_remote
+                    && sessions.iter().all(|s| s.id != dst.id)
+                {
+                    sessions.push(Arc::clone(dst));
+                }
+            }
+            Self::Drop { dst_remote, .. } => {
+                if let Some(dst) = dst_remote {
+                    sessions.push(Arc::clone(dst));
+                }
+            }
+        }
+        sessions
+    }
+}
+
+enum TransferAuthEvent {
+    Ready(PendingTransfer),
+    NeedsInteractive {
+        session: Arc<SshSession>,
+        pending: PendingTransfer,
+    },
+    Err(String),
+}
+
 struct Channels {
     preview_tx: mpsc::UnboundedSender<preview::PreviewRequest>,
     video_tx: mpsc::UnboundedSender<VideoCommand>,
     dir_size_tx: mpsc::UnboundedSender<DirSizeRequest>,
     dir_size_result_tx: mpsc::UnboundedSender<DirSizeUpdate>,
     op_tx: mpsc::UnboundedSender<TaskResult>,
+    progress_tx: mpsc::UnboundedSender<TransferProgress>,
+    transfer_auth_tx: mpsc::UnboundedSender<TransferAuthEvent>,
     fuzzy_tx: mpsc::UnboundedSender<FuzzyBatch>,
     remote_dir_tx: mpsc::UnboundedSender<RemoteDirResult>,
     ssh_connect_tx: mpsc::UnboundedSender<SshConnectResult>,
@@ -394,6 +451,10 @@ enum SuspendAction {
     BulkRename(Vec<PathBuf>),
     Subshell,
     SshInteractiveAuth(SshTarget),
+    SshReauthForTransfer {
+        session: Arc<SshSession>,
+        pending: PendingTransfer,
+    },
     RemoteEditLocal {
         session: Arc<SshSession>,
         remote_path: PathBuf,
@@ -428,11 +489,15 @@ async fn run_app(
     picker: Picker,
 ) -> Result<PathBuf> {
     let preview_cfg = Arc::new(RwLock::new(config.preview.clone()));
+    let syntax_ctx = Arc::new(RwLock::new((config.theme.clone(), config.syntax.clone())));
     let mut app = App::new(start_dir, config)?;
     let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
     let is_tmux = picker.tmux_detected();
-    let (preview_tx, mut preview_rx) =
-        spawn_preview_worker(picker.clone(), Arc::clone(&preview_cfg));
+    let (preview_tx, mut preview_rx) = spawn_preview_worker(
+        picker.clone(),
+        Arc::clone(&preview_cfg),
+        Arc::clone(&syntax_ctx),
+    );
     let (video_tx, mut video_rx) = spawn_video_player(
         picker,
         Arc::clone(&preview_cfg),
@@ -441,12 +506,16 @@ async fn run_app(
     let (dir_size_tx, mut dir_size_rx) = spawn_dir_size_worker();
     let (remote_du_tx, mut remote_du_rx) = mpsc::unbounded_channel::<DirSizeUpdate>();
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<TaskResult>();
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferProgress>();
+    let (transfer_auth_tx, mut transfer_auth_rx) = mpsc::unbounded_channel::<TransferAuthEvent>();
     let (fuzzy_tx, mut fuzzy_rx) = mpsc::unbounded_channel::<FuzzyBatch>();
     let (remote_dir_tx, mut remote_dir_rx) = mpsc::unbounded_channel::<RemoteDirResult>();
     let (ssh_connect_tx, mut ssh_connect_rx) = mpsc::unbounded_channel::<SshConnectResult>();
     let (remote_file_tx, mut remote_file_rx) = mpsc::unbounded_channel::<RemoteFileReady>();
+    let (lsp_tx, mut lsp_rx) = mpsc::unbounded_channel::<LspEvent>();
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
     let (cfg_watch_tx, mut cfg_watch_rx) = mpsc::unbounded_channel::<()>();
+    let mut lsp = LspManager::new(app.config.lsp.clone(), lsp_tx);
 
     let mut watcher = DirWatcher::new(watch_tx);
     watcher.watch(&app.cwd);
@@ -460,6 +529,8 @@ async fn run_app(
         dir_size_tx,
         dir_size_result_tx: remote_du_tx,
         op_tx,
+        progress_tx,
+        transfer_auth_tx,
         fuzzy_tx,
         remote_dir_tx,
         ssh_connect_tx,
@@ -471,7 +542,7 @@ async fn run_app(
         app.set_error(format!("Config warning: {first_warn}"));
     }
 
-    let _ = apply_lua_commands(&mut app, &lua, &channels);
+    let _ = apply_lua_commands(&mut app, &lua, &mut lsp, &channels);
     if !app.is_remote() {
         watcher.watch(&app.cwd);
     }
@@ -487,13 +558,14 @@ async fn run_app(
         if let Some(entry) = app.selected_entry().cloned() {
             let errs = lua.dispatch_select(&entry);
             report_lua_errors(&mut app, &errs);
-            let _ = apply_lua_commands(&mut app, &lua, &channels);
+            let _ = apply_lua_commands(&mut app, &lua, &mut lsp, &channels);
         }
     }
 
     let mut input = TerminalInput::spawn();
     let mut watch_deadline: Option<Instant> = None;
     let mut cfg_watch_deadline: Option<Instant> = None;
+    let mut lsp_change_deadline: Option<(Instant, PathBuf)> = None;
     let mut had_live_video = false;
     let mut bar_eval = lua.bar_evaluator();
     let mut last_bar_error: Option<String> = None;
@@ -549,6 +621,7 @@ async fn run_app(
         }
 
         if app.should_quit {
+            lsp.shutdown_all();
             let _ = channels.video_tx.send(VideoCommand::Stop);
             if is_kitty && had_live_video {
                 let _ = terminal
@@ -569,6 +642,13 @@ async fn run_app(
         let cfg_watch_sleep = async {
             match cfg_watch_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        let lsp_change_sleep = async {
+            match lsp_change_deadline {
+                Some((deadline, _)) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -597,32 +677,101 @@ async fn run_app(
 
                             let prev_workspace = app.workspace;
                             let prev_ed_mode = app.editor.mode.lua_name();
+                            let prev_buf_len = app.editor.buffers.len();
+                            let prev_buf_chars = app
+                                .editor
+                                .active_buffer()
+                                .map(|b| (b.path.clone(), b.rope.len_chars(), b.undo_stack.len()));
 
                             let suspend: Option<SuspendAction> = if app.is_editor_focused() {
-                                let ed_action = app.editor.handle_key(key, &app.config.project);
-                                handle_editor_action(&mut app, ed_action, &channels)
+                                if let Some(mode_bucket) = app.editor.mode.keymap_mode_bucket() {
+                                    let buf_info = app
+                                        .editor
+                                        .active_buffer()
+                                        .map(EditorBufferInfo::from_buffer);
+                                    let (hook_outcome, errs) = lua.dispatch_editor_key(
+                                        key,
+                                        mode_bucket,
+                                        &app.cwd,
+                                        app.project_root.as_deref(),
+                                        buf_info.as_ref(),
+                                    );
+                                    report_lua_errors(&mut app, &errs);
+                                    let from_cmds =
+                                        apply_lua_commands(&mut app, &lua, &mut lsp, &channels);
+
+                                    match hook_outcome {
+                                        EditorKeyHookOutcome::Handled => from_cmds,
+                                        EditorKeyHookOutcome::NamedAction(name) => {
+                                            let ed_action = app
+                                                .editor
+                                                .run_named_action(&name, &app.config.project);
+                                            handle_editor_action(
+                                                &mut app, &lua, &mut lsp, ed_action, &channels,
+                                            )
+                                            .or(from_cmds)
+                                        }
+                                        EditorKeyHookOutcome::EditorCmd(cmd) => {
+                                            let ed_action = app.editor.run_command(&cmd);
+                                            handle_editor_action(
+                                                &mut app, &lua, &mut lsp, ed_action, &channels,
+                                            )
+                                            .or(from_cmds)
+                                        }
+                                        EditorKeyHookOutcome::Pass => {
+                                            let ed_action =
+                                                app.editor.handle_key(key, &app.config.project);
+                                            handle_editor_action(
+                                                &mut app, &lua, &mut lsp, ed_action, &channels,
+                                            )
+                                            .or(from_cmds)
+                                        }
+                                    }
+                                } else {
+                                    let ed_action = app.editor.handle_key(key, &app.config.project);
+                                    handle_editor_action(
+                                        &mut app, &lua, &mut lsp, ed_action, &channels,
+                                    )
+                                }
                             } else if matches!(app.mode, InputMode::Normal) {
                                 let (hook_outcome, errs) =
                                     lua.dispatch_key(key, &app.cwd, app.selected_entry());
                                 report_lua_errors(&mut app, &errs);
 
-                                let from_cmds = apply_lua_commands(&mut app, &lua, &channels);
+                                let from_cmds =
+                                    apply_lua_commands(&mut app, &lua, &mut lsp, &channels);
 
                                 match hook_outcome {
                                     KeyHookOutcome::Handled => from_cmds,
                                     KeyHookOutcome::Action(act) => {
-                                        handle_action(&mut app, &lua, act, &channels).or(from_cmds)
+                                        handle_action(&mut app, &lua, &mut lsp, act, &channels)
+                                            .or(from_cmds)
                                     }
                                     KeyHookOutcome::Pass => {
                                         let action = map_key_event(key, &app.mode);
-                                        handle_action(&mut app, &lua, action, &channels)
+                                        handle_action(&mut app, &lua, &mut lsp, action, &channels)
                                             .or(from_cmds)
                                     }
                                 }
                             } else {
                                 let action = map_key_event(key, &app.mode);
-                                handle_action(&mut app, &lua, action, &channels)
+                                handle_action(&mut app, &lua, &mut lsp, action, &channels)
                             };
+
+                            // Schedule debounced LSP didChange if active buffer content changed.
+                            let now_buf_chars = app
+                                .editor
+                                .active_buffer()
+                                .map(|b| (b.path.clone(), b.rope.len_chars(), b.undo_stack.len()));
+                            if app.editor.buffers.len() == prev_buf_len
+                                && now_buf_chars != prev_buf_chars
+                                && let Some(buf) = app.editor.active_buffer()
+                                && buf.remote.is_none()
+                                && let Some(ref p) = buf.path
+                            {
+                                lsp_change_deadline =
+                                    Some((Instant::now() + LSP_CHANGE_DEBOUNCE, p.clone()));
+                            }
 
                             let now_ed_mode = app.editor.mode.lua_name();
                             if app.workspace != prev_workspace
@@ -638,7 +787,7 @@ async fn run_app(
                                     app.project_root.as_deref(),
                                 );
                                 report_lua_errors(&mut app, &errs);
-                                let _ = apply_lua_commands(&mut app, &lua, &channels);
+                                let _ = apply_lua_commands(&mut app, &lua, &mut lsp, &channels);
                             }
 
                             if !app.is_remote() {
@@ -665,6 +814,13 @@ async fn run_app(
                             app.clear_status();
                             if app.is_editor_focused() {
                                 app.editor.handle_paste(&text, &app.config.project);
+                                if let Some(buf) = app.editor.active_buffer()
+                                    && buf.remote.is_none()
+                                    && let Some(ref p) = buf.path
+                                {
+                                    lsp_change_deadline =
+                                        Some((Instant::now() + LSP_CHANGE_DEBOUNCE, p.clone()));
+                                }
                             } else {
                                 handle_paste_event(&mut app, &text, &channels);
                             }
@@ -684,7 +840,8 @@ async fn run_app(
                             if !matches!(action, Action::None) {
                                 let prev_workspace = app.workspace;
                                 let prev_ed_mode = app.editor.mode.lua_name();
-                                let suspend = handle_action(&mut app, &lua, action, &channels);
+                                let suspend =
+                                    handle_action(&mut app, &lua, &mut lsp, action, &channels);
 
                                 let now_ed_mode = app.editor.mode.lua_name();
                                 if app.workspace != prev_workspace
@@ -700,7 +857,7 @@ async fn run_app(
                                         app.project_root.as_deref(),
                                     );
                                     report_lua_errors(&mut app, &errs);
-                                    let _ = apply_lua_commands(&mut app, &lua, &channels);
+                                    let _ = apply_lua_commands(&mut app, &lua, &mut lsp, &channels);
                                 }
 
                                 if !app.is_remote() {
@@ -800,6 +957,7 @@ async fn run_app(
                                         "Opened remote {} in editor",
                                         entry.name
                                     ));
+                                    notify_buf_open(&mut app, &lua, &mut lsp, &channels);
                                 }
                                 Err(err) => app.set_error(format!("{err}")),
                             }
@@ -825,7 +983,7 @@ async fn run_app(
                                 ..entry
                             };
                             if let Some(spec) =
-                                resolve_open_spec(&mut app, &lua, &local_entry, &channels)
+                                resolve_open_spec(&mut app, &lua, &mut lsp, &local_entry, &channels)
                             {
                                 execute_suspend_flow(
                                     terminal,
@@ -870,6 +1028,44 @@ async fn run_app(
                     }
                 }
             }
+            Some(lsp_ev) = lsp_rx.recv() => {
+                match lsp_ev {
+                    LspEvent::Diagnostics { path, items } => {
+                        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+                        if items.is_empty() {
+                            app.lsp_diagnostics.remove(&canon);
+                        } else {
+                            app.lsp_diagnostics.insert(canon, items);
+                        }
+                    }
+                    LspEvent::GotoDefinition { path, line, col } => {
+                        match app.open_file_in_editor(path.clone(), None) {
+                            Ok(()) => {
+                                app.editor
+                                    .goto_position(line, col, app.config.project.tab_width);
+                                notify_buf_open(&mut app, &lua, &mut lsp, &channels);
+                            }
+                            Err(err) => app.set_error(format!("LSP goto failed: {err}")),
+                        }
+                    }
+                    LspEvent::Hover { title, content } => {
+                        app.mode = InputMode::Hover { title, content };
+                    }
+                    LspEvent::Status(msg) => app.set_info(msg),
+                    LspEvent::Error(msg) => app.set_error(msg),
+                }
+            }
+            _ = lsp_change_sleep => {
+                if let Some((_, path)) = lsp_change_deadline.take()
+                    && let Some(buf) = app
+                        .editor
+                        .buffers
+                        .iter()
+                        .find(|b| b.remote.is_none() && b.path.as_deref() == Some(path.as_path()))
+                {
+                    lsp.did_change(&path, buf.rope.to_string());
+                }
+            }
             Some(()) = watch_rx.recv() => {
                 while watch_rx.try_recv().is_ok() {}
                 if !app.op_in_progress && !app.is_remote() {
@@ -900,17 +1096,20 @@ async fn run_app(
                         let preview_changed = app.config.preview.syntax_theme
                             != fresh_cfg.preview.syntax_theme
                             || app.config.preview.max_lines != fresh_cfg.preview.max_lines
-                            || app.config.preview.max_bytes != fresh_cfg.preview.max_bytes;
+                            || app.config.preview.max_bytes != fresh_cfg.preview.max_bytes
+                            || app.config.syntax != fresh_cfg.syntax;
 
                         app.config.apply_safe_reload(fresh_cfg);
                         app.refresh_parent_entries();
-                        if preview_changed {
-                            app.editor.invalidate_all_highlights();
-                        }
+                        app.refresh_syntax_theme();
+                        lsp.sync_config(app.config.lsp.clone());
                         bar_eval = fresh_bar_eval;
                         last_bar_error = None;
                         if let Ok(mut guard) = preview_cfg.write() {
                             *guard = app.config.preview.clone();
+                        }
+                        if let Ok(mut guard) = syntax_ctx.write() {
+                            *guard = (app.config.theme.clone(), app.config.syntax.clone());
                         }
                         config_watcher.sync_dirs(&watch_dirs);
 
@@ -925,6 +1124,35 @@ async fn run_app(
                     }
                     Err(err) => {
                         app.set_error(format!("Config reload failed: {err}"));
+                    }
+                }
+            }
+            Some(mut prog) = progress_rx.recv() => {
+                while let Ok(newer) = progress_rx.try_recv() {
+                    prog = newer;
+                }
+                app.apply_transfer_progress(prog);
+            }
+            Some(auth_ev) = transfer_auth_rx.recv() => {
+                match auth_ev {
+                    TransferAuthEvent::Ready(pending) => {
+                        execute_pending_transfer(&mut app, pending, &channels);
+                    }
+                    TransferAuthEvent::NeedsInteractive { session, pending } => {
+                        execute_suspend_flow(
+                            terminal,
+                            &mut app,
+                            SuspendAction::SshReauthForTransfer { session, pending },
+                            &mut input,
+                            &channels,
+                            &mut watch_deadline,
+                        )
+                        .await;
+                    }
+                    TransferAuthEvent::Err(msg) => {
+                        app.op_in_progress = false;
+                        app.transfer = None;
+                        app.set_error(msg);
                     }
                 }
             }
@@ -962,6 +1190,7 @@ fn report_lua_errors(app: &mut App, errors: &[String]) {
 fn apply_lua_commands(
     app: &mut App,
     lua: &LuaRuntime,
+    lsp: &mut LspManager,
     channels: &Channels,
 ) -> Option<SuspendAction> {
     let mut pending = None;
@@ -991,8 +1220,70 @@ fn apply_lua_commands(
             LuaHostCommand::Notify(msg) => app.set_info(msg),
             LuaHostCommand::NotifyError(msg) => app.set_error(msg),
             LuaHostCommand::Action(act) => {
-                if let Some(s) = handle_action(app, lua, act, channels) {
+                if let Some(s) = handle_action(app, lua, lsp, act, channels) {
                     pending = Some(s);
+                }
+            }
+            LuaHostCommand::OpenBuffer(raw_path) => {
+                let resolved = if raw_path.is_absolute() {
+                    raw_path
+                } else {
+                    app.cwd.join(raw_path)
+                };
+                match app.open_file_in_editor(resolved, None) {
+                    Ok(()) => {
+                        if let Some(s) = notify_buf_open(app, lua, lsp, channels) {
+                            pending = Some(s);
+                        }
+                    }
+                    Err(err) => app.set_error(format!("{err}")),
+                }
+            }
+            LuaHostCommand::ToggleProjectMode => {
+                app.toggle_project_mode();
+                if (app.workspace == WorkspaceMode::Explorer
+                    || app.main_pane == MainPaneKind::Preview)
+                    && let Some(req) = app.make_preview_request()
+                {
+                    let _ = channels.preview_tx.send(req);
+                }
+            }
+            LuaHostCommand::SaveBuffer(path) => {
+                if let Some(s) =
+                    handle_editor_action(app, lua, lsp, EditorAction::SaveCurrent(path), channels)
+                {
+                    pending = Some(s);
+                }
+            }
+            LuaHostCommand::CloseBuffer(force) => {
+                if let Some(s) = handle_editor_action(
+                    app,
+                    lua,
+                    lsp,
+                    EditorAction::CloseBuffer { force },
+                    channels,
+                ) {
+                    pending = Some(s);
+                }
+            }
+            LuaHostCommand::EditorCommand(raw_cmd) => {
+                let ed_act = app.editor.run_command(&raw_cmd);
+                if let Some(s) = handle_editor_action(app, lua, lsp, ed_act, channels) {
+                    pending = Some(s);
+                }
+            }
+            LuaHostCommand::FocusSidebar => {
+                if app.workspace == WorkspaceMode::Project {
+                    app.sidebar_visible = true;
+                    app.project_focus = ProjectFocus::Sidebar;
+                }
+            }
+            LuaHostCommand::FocusEditor => {
+                if app.workspace == WorkspaceMode::Project {
+                    if app.editor.has_buffers() {
+                        app.main_pane = MainPaneKind::Editor;
+                    }
+                    app.project_focus = ProjectFocus::Main;
                 }
             }
             LuaHostCommand::Quit => app.should_quit = true,
@@ -1030,6 +1321,7 @@ fn edit_active_prompt(app: &mut App, edit: impl FnOnce(&mut PromptState)) -> boo
 fn handle_action(
     app: &mut App,
     lua: &LuaRuntime,
+    lsp: &mut LspManager,
     action: Action,
     channels: &Channels,
 ) -> Option<SuspendAction> {
@@ -1138,7 +1430,7 @@ fn handle_action(
                             needs_preview = true;
                         }
                         if app.register_list_click(idx) {
-                            suspend_action = handle_action(app, lua, Action::Open, channels);
+                            suspend_action = handle_action(app, lua, lsp, Action::Open, channels);
                         }
                     }
                 }
@@ -1175,8 +1467,16 @@ fn handle_action(
                     .find(|(rect, _)| rect.contains(at))
             {
                 app.editor.select_buffer(tab_idx);
+                let closing_path = app
+                    .editor
+                    .active_buffer()
+                    .filter(|b| b.remote.is_none())
+                    .and_then(|b| b.path.clone());
                 match app.editor.close_active(false) {
                     Ok(now_empty) => {
+                        if let Some(p) = closing_path {
+                            lsp.did_close(&p);
+                        }
                         if now_empty {
                             app.main_pane = MainPaneKind::Preview;
                             app.project_focus = ProjectFocus::Sidebar;
@@ -1266,7 +1566,7 @@ fn handle_action(
                 } else if !force_external && entry.kind == FileKind::Text {
                     let (outcome, errs) = lua.dispatch_open(&entry);
                     report_lua_errors(app, &errs);
-                    let _ = apply_lua_commands(app, lua, channels);
+                    let _ = apply_lua_commands(app, lua, lsp, channels);
                     match outcome {
                         OpenHookOutcome::Handled => {}
                         OpenHookOutcome::Command {
@@ -1285,9 +1585,11 @@ fn handle_action(
                             if app.config.project.open_on_enter
                                 || app.workspace == WorkspaceMode::Project
                             {
-                                if let Err(err) = app.open_file_in_editor(entry.path.clone(), None)
-                                {
-                                    app.set_error(format!("{err}"));
+                                match app.open_file_in_editor(entry.path.clone(), None) {
+                                    Ok(()) => {
+                                        suspend_action = notify_buf_open(app, lua, lsp, channels);
+                                    }
+                                    Err(err) => app.set_error(format!("{err}")),
                                 }
                             } else {
                                 let editor = resolve_default_editor(app.config.editor.as_deref());
@@ -1300,7 +1602,7 @@ fn handle_action(
                             }
                         }
                     }
-                } else if let Some(spec) = resolve_open_spec(app, lua, &entry, channels) {
+                } else if let Some(spec) = resolve_open_spec(app, lua, lsp, &entry, channels) {
                     suspend_action = Some(SuspendAction::Open(spec));
                 }
             }
@@ -1446,21 +1748,21 @@ fn handle_action(
             if let InputMode::ConfirmDrop(sources) =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                spawn_drop_transfer(app, sources, DropTransferKind::Copy, &channels.op_tx);
+                spawn_drop_transfer(app, sources, DropTransferKind::Copy, channels);
             }
         }
         Action::ConfirmDropMove => {
             if let InputMode::ConfirmDrop(sources) =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                spawn_drop_transfer(app, sources, DropTransferKind::Move, &channels.op_tx);
+                spawn_drop_transfer(app, sources, DropTransferKind::Move, channels);
             }
         }
         Action::ConfirmDropSymlink => {
             if let InputMode::ConfirmDrop(sources) =
                 std::mem::replace(&mut app.mode, InputMode::Normal)
             {
-                spawn_drop_transfer(app, sources, DropTransferKind::Symlink, &channels.op_tx);
+                spawn_drop_transfer(app, sources, DropTransferKind::Symlink, channels);
             }
         }
         Action::ConfirmDropJump => {
@@ -1496,7 +1798,7 @@ fn handle_action(
                 } else {
                     match FileEntry::from_path(first) {
                         Ok(entry) => {
-                            if let Some(spec) = resolve_open_spec(app, lua, &entry, channels) {
+                            if let Some(spec) = resolve_open_spec(app, lua, lsp, &entry, channels) {
                                 suspend_action = Some(SuspendAction::Open(spec));
                             }
                         }
@@ -1590,7 +1892,7 @@ fn handle_action(
             if app.op_in_progress {
                 app.set_error("Another file operation is already running");
             } else if let Some(clip) = app.clipboard.clone() {
-                spawn_paste_operation(app, clip, &channels.op_tx);
+                spawn_paste_operation(app, clip, channels);
             } else {
                 app.set_info("Clipboard is empty");
             }
@@ -1955,7 +2257,7 @@ fn handle_action(
         needs_dir_sizes = true;
         let errs = lua.dispatch_cd(&app.cwd, &prev_cwd);
         report_lua_errors(app, &errs);
-        let _ = apply_lua_commands(app, lua, channels);
+        let _ = apply_lua_commands(app, lua, lsp, channels);
     }
 
     let now_selected = app.selected_entry().cloned();
@@ -1964,7 +2266,7 @@ fn handle_action(
     {
         let errs = lua.dispatch_select(entry);
         report_lua_errors(app, &errs);
-        let _ = apply_lua_commands(app, lua, channels);
+        let _ = apply_lua_commands(app, lua, lsp, channels);
     }
 
     if needs_preview {
@@ -1981,8 +2283,123 @@ fn handle_action(
     suspend_action
 }
 
+fn notify_buf_open(
+    app: &mut App,
+    lua: &LuaRuntime,
+    lsp: &mut LspManager,
+    channels: &Channels,
+) -> Option<SuspendAction> {
+    if let Some(buf) = app.editor.active_buffer()
+        && buf.remote.is_none()
+        && let Some(ref path) = buf.path
+    {
+        lsp.did_open(path, buf.rope.to_string(), app.project_root.as_deref());
+    }
+    let info = app.editor.active_buffer().map(EditorBufferInfo::from_buffer)?;
+    let errs = lua.dispatch_buf_open(&info);
+    report_lua_errors(app, &errs);
+    apply_lua_commands(app, lua, lsp, channels)
+}
+
+fn notify_buf_save(
+    app: &mut App,
+    lua: &LuaRuntime,
+    lsp: &mut LspManager,
+    channels: &Channels,
+) -> Option<SuspendAction> {
+    if let Some(buf) = app.editor.active_buffer()
+        && buf.remote.is_none()
+        && let Some(ref path) = buf.path
+    {
+        lsp.did_save(path, buf.rope.to_string());
+    }
+    let info = app.editor.active_buffer().map(EditorBufferInfo::from_buffer)?;
+    let errs = lua.dispatch_buf_save(&info);
+    report_lua_errors(app, &errs);
+    apply_lua_commands(app, lua, lsp, channels)
+}
+
+fn save_active_buffer(
+    app: &mut App,
+    lua: &LuaRuntime,
+    lsp: &mut LspManager,
+    explicit_path: Option<PathBuf>,
+    channels: &Channels,
+) -> (bool, Option<SuspendAction>) {
+    let cwd = app.cwd.clone();
+    let Some(buf) = app.editor.active_buffer_mut() else {
+        return (false, None);
+    };
+    let target = match explicit_path {
+        Some(p) => {
+            if p.is_absolute() {
+                Some(p)
+            } else {
+                Some(cwd.join(p))
+            }
+        }
+        None => buf.path.clone(),
+    };
+    let Some(local_path) = target else {
+        app.set_error("No file name (use :w <path>)");
+        return (false, None);
+    };
+    if let Err(err) = editor::edit::write_rope_to_disk(&buf.rope, &local_path) {
+        app.set_error(format!("Save failed: {err}"));
+        return (false, None);
+    }
+    let first_line = (buf.rope.len_lines() > 0).then(|| buf.rope.line(0).to_string());
+    let path_changed = buf.path.as_deref() != Some(local_path.as_path());
+    buf.path = Some(local_path.clone());
+    buf.dirty = false;
+    if path_changed {
+        buf.highlighter
+            .reset_for_path(Some(&local_path), first_line.as_deref());
+    }
+
+    let remote_opt = buf.remote.clone();
+    if let Some(rem) = remote_opt {
+        let tx = channels.op_tx.clone();
+        let prog_tx = channels.progress_tx.clone();
+        let name = rem
+            .remote_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rem.remote_path.display().to_string());
+        let host = rem.session.display_label();
+        app.op_in_progress = true;
+        app.set_info(format!("Uploading {name} to {host}..."));
+        tokio::spawn(async move {
+            let res = match rem
+                .session
+                .upload_file_with_progress(&local_path, &rem.remote_path, Some(prog_tx))
+                .await
+            {
+                Ok(_) => TaskResult::Ok {
+                    message: format!("Saved & uploaded {name} to {host}"),
+                    select_path: Some(rem.remote_path),
+                    clear_clipboard: false,
+                },
+                Err(e) => TaskResult::Err(format!("Upload failed: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+    } else {
+        let name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| local_path.display().to_string());
+        app.set_info(format!("Saved {name}"));
+    }
+
+    let suspend = notify_buf_save(app, lua, lsp, channels);
+    (true, suspend)
+}
+
 fn handle_editor_action(
     app: &mut App,
+    lua: &LuaRuntime,
+    lsp: &mut LspManager,
     action: EditorAction,
     channels: &Channels,
 ) -> Option<SuspendAction> {
@@ -2024,9 +2441,75 @@ fn handle_editor_action(
             app.project_focus = ProjectFocus::Sidebar;
             None
         }
+        EditorAction::GotoDefinition => {
+            if let Some(buf) = app.editor.active_buffer()
+                && buf.remote.is_none()
+                && let Some(ref p) = buf.path
+            {
+                if !lsp.request_definition(p, buf.cursor.line, buf.cursor.col) {
+                    app.set_info("No LSP server active for this file");
+                }
+            } else {
+                app.set_info("No LSP server active for this file");
+            }
+            None
+        }
+        EditorAction::Hover => {
+            if let Some(buf) = app.editor.active_buffer()
+                && buf.remote.is_none()
+                && let Some(ref p) = buf.path
+            {
+                if !lsp.request_hover(p, buf.cursor.line, buf.cursor.col) {
+                    app.set_info("No LSP server active for this file");
+                }
+            } else {
+                app.set_info("No LSP server active for this file");
+            }
+            None
+        }
+        EditorAction::NextDiagnostic | EditorAction::PrevDiagnostic => {
+            let forward = matches!(action, EditorAction::NextDiagnostic);
+            let diags = app.diagnostics_for_active_buffer().to_vec();
+            if diags.is_empty() {
+                app.set_info("No diagnostics in buffer");
+                return None;
+            }
+            let cur = app
+                .editor
+                .active_buffer()
+                .map(|b| (b.cursor.line, b.cursor.col))
+                .unwrap_or((0, 0));
+            let target = if forward {
+                diags
+                    .iter()
+                    .find(|d| (d.line, d.col) > cur)
+                    .unwrap_or(&diags[0])
+            } else {
+                diags
+                    .iter()
+                    .rev()
+                    .find(|d| (d.line, d.col) < cur)
+                    .unwrap_or(&diags[diags.len() - 1])
+            };
+            let line = target.line;
+            let col = target.col;
+            let msg = format!("[{}] {}", target.severity.sign(), target.message);
+            app.editor
+                .goto_position(line, col, app.config.project.tab_width);
+            app.set_info(msg);
+            None
+        }
         EditorAction::CloseBuffer { force } => {
+            let closing_path = app
+                .editor
+                .active_buffer()
+                .filter(|b| b.remote.is_none())
+                .and_then(|b| b.path.clone());
             match app.editor.close_active(force) {
                 Ok(now_empty) => {
+                    if let Some(p) = closing_path {
+                        lsp.did_close(&p);
+                    }
                     if now_empty {
                         app.main_pane = MainPaneKind::Preview;
                         app.project_focus = ProjectFocus::Sidebar;
@@ -2050,64 +2533,34 @@ fn handle_editor_action(
             None
         }
         EditorAction::SaveCurrent(explicit_path) => {
-            let cwd = app.cwd.clone();
-            let buf = app.editor.active_buffer_mut()?;
-            let target = match explicit_path {
-                Some(p) => {
-                    if p.is_absolute() {
-                        Some(p)
-                    } else {
-                        Some(cwd.join(p))
+            let (_, suspend) = save_active_buffer(app, lua, lsp, explicit_path, channels);
+            suspend
+        }
+        EditorAction::SaveAndClose(explicit_path) => {
+            let (saved, suspend) = save_active_buffer(app, lua, lsp, explicit_path, channels);
+            if saved {
+                let closing_path = app
+                    .editor
+                    .active_buffer()
+                    .filter(|b| b.remote.is_none())
+                    .and_then(|b| b.path.clone());
+                let is_remote = app.editor.active_buffer().is_some_and(|b| b.remote.is_some());
+                if !is_remote {
+                    if let Some(p) = closing_path {
+                        lsp.did_close(&p);
+                    }
+                    if let Ok(now_empty) = app.editor.close_active(true)
+                        && now_empty
+                    {
+                        app.main_pane = MainPaneKind::Preview;
+                        app.project_focus = ProjectFocus::Sidebar;
+                        if let Some(req) = app.make_preview_request() {
+                            let _ = channels.preview_tx.send(req);
+                        }
                     }
                 }
-                None => buf.path.clone(),
-            };
-            let Some(local_path) = target else {
-                app.set_error("No file name (use :w <path>)");
-                return None;
-            };
-            if let Err(err) = editor::edit::write_rope_to_disk(&buf.rope, &local_path) {
-                app.set_error(format!("Save failed: {err}"));
-                return None;
             }
-            let first_line = (buf.rope.len_lines() > 0).then(|| buf.rope.line(0).to_string());
-            let path_changed = buf.path.as_deref() != Some(local_path.as_path());
-            buf.path = Some(local_path.clone());
-            buf.dirty = false;
-            if path_changed {
-                buf.highlighter
-                    .reset_for_path(Some(&local_path), first_line.as_deref());
-            }
-
-            if let Some(rem) = buf.remote.clone() {
-                let tx = channels.op_tx.clone();
-                let name = rem
-                    .remote_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| rem.remote_path.display().to_string());
-                let host = rem.session.display_label();
-                app.op_in_progress = true;
-                app.set_info(format!("Uploading {name} to {host}..."));
-                tokio::spawn(async move {
-                    let res = match rem.session.upload_file(&local_path, &rem.remote_path).await {
-                        Ok(_) => TaskResult::Ok {
-                            message: format!("Saved & uploaded {name} to {host}"),
-                            select_path: Some(rem.remote_path),
-                            clear_clipboard: false,
-                        },
-                        Err(e) => TaskResult::Err(format!("Upload failed: {e}")),
-                    };
-                    let _ = tx.send(res);
-                });
-            } else {
-                let name = local_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| local_path.display().to_string());
-                app.set_info(format!("Saved {name}"));
-            }
-            None
+            suspend
         }
         EditorAction::OpenPath(raw_path) => {
             let resolved = if raw_path.is_absolute() {
@@ -2115,10 +2568,13 @@ fn handle_editor_action(
             } else {
                 app.cwd.join(raw_path)
             };
-            if let Err(err) = app.open_file_in_editor(resolved, None) {
-                app.set_error(format!("{err}"));
+            match app.open_file_in_editor(resolved, None) {
+                Ok(()) => notify_buf_open(app, lua, lsp, channels),
+                Err(err) => {
+                    app.set_error(format!("{err}"));
+                    None
+                }
             }
-            None
         }
         EditorAction::OpenExternal(path) => {
             let editor_bin = resolve_default_editor(app.config.editor.as_deref());
@@ -2162,10 +2618,10 @@ fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {
                     app.mode = InputMode::ConfirmDrop(dropped);
                 }
                 DropAction::Copy => {
-                    spawn_drop_transfer(app, dropped, DropTransferKind::Copy, &channels.op_tx);
+                    spawn_drop_transfer(app, dropped, DropTransferKind::Copy, channels);
                 }
                 DropAction::Move => {
-                    spawn_drop_transfer(app, dropped, DropTransferKind::Move, &channels.op_tx);
+                    spawn_drop_transfer(app, dropped, DropTransferKind::Move, channels);
                 }
             }
         }
@@ -2184,101 +2640,31 @@ fn spawn_drop_transfer(
     app: &mut App,
     sources: Vec<PathBuf>,
     kind: DropTransferKind,
-    op_tx: &mpsc::UnboundedSender<TaskResult>,
+    channels: &Channels,
 ) {
     if app.op_in_progress {
         app.set_error("Another file operation is already running");
         return;
     }
-    let dest_dir = app.cwd.clone();
-    let tx = op_tx.clone();
-    app.op_in_progress = true;
-    if let Some(sess) = app.remote.clone() {
-        tokio::spawn(async move {
-            let result = match kind {
-                DropTransferKind::Symlink => {
-                    TaskResult::Err("Cannot symlink local files directly onto remote host".into())
-                }
-                DropTransferKind::Copy | DropTransferKind::Move => {
-                    let is_move = matches!(kind, DropTransferKind::Move);
-                    let mut uploaded = 0usize;
-                    let mut err_msg = None;
-                    for src in &sources {
-                        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        let dst = sess.unique_remote_path(&dest_dir, name).await;
-                        match sess.upload_recursive(src, &dst).await {
-                            Ok(()) => {
-                                if is_move {
-                                    let _ = ops::delete_entries(std::slice::from_ref(src));
-                                }
-                                uploaded += 1;
-                            }
-                            Err(e) => {
-                                err_msg = Some(format!("Remote upload failed: {e}"));
-                                break;
-                            }
-                        }
-                    }
-                    match err_msg {
-                        Some(msg) => TaskResult::Err(msg),
-                        None => TaskResult::Ok {
-                            message: if is_move {
-                                format!("Uploaded & moved {uploaded} item(s)")
-                            } else {
-                                format!("Uploaded {uploaded} item(s)")
-                            },
-                            select_path: None,
-                            clear_clipboard: false,
-                        },
-                    }
-                }
-            };
-            let _ = tx.send(result);
-        });
-        return;
-    }
-    tokio::task::spawn_blocking(move || {
-        let result = match kind {
-            DropTransferKind::Move => match ops::move_entries(&sources, &dest_dir) {
-                Ok(n) => TaskResult::Ok {
-                    message: format!("Moved {n} dropped item(s)"),
-                    select_path: None,
-                    clear_clipboard: false,
-                },
-                Err(e) => TaskResult::Err(format!("Drop move failed: {e}")),
-            },
-            DropTransferKind::Copy => match ops::copy_entries(&sources, &dest_dir) {
-                Ok(n) => TaskResult::Ok {
-                    message: format!("Copied {n} dropped item(s)"),
-                    select_path: None,
-                    clear_clipboard: false,
-                },
-                Err(e) => TaskResult::Err(format!("Drop copy failed: {e}")),
-            },
-            DropTransferKind::Symlink => match ops::symlink_entries(&sources, &dest_dir) {
-                Ok(n) => TaskResult::Ok {
-                    message: format!("Linked {n} dropped item(s)"),
-                    select_path: None,
-                    clear_clipboard: false,
-                },
-                Err(e) => TaskResult::Err(format!("Drop symlink failed: {e}")),
-            },
-        };
-        let _ = tx.send(result);
-    });
+    let pending = PendingTransfer::Drop {
+        sources,
+        kind,
+        dest_dir: app.cwd.clone(),
+        dst_remote: app.remote.clone(),
+    };
+    start_or_preflight_transfer(app, pending, channels);
 }
 
 fn resolve_open_spec(
     app: &mut App,
     lua: &LuaRuntime,
+    lsp: &mut LspManager,
     entry: &FileEntry,
     channels: &Channels,
 ) -> Option<OpenSpec> {
     let (outcome, errs) = lua.dispatch_open(entry);
     report_lua_errors(app, &errs);
-    let _ = apply_lua_commands(app, lua, channels);
+    let _ = apply_lua_commands(app, lua, lsp, channels);
 
     match outcome {
         OpenHookOutcome::Handled => None,
@@ -2444,6 +2830,7 @@ fn run_suspend_action(
             }
         }
         SuspendAction::SshInteractiveAuth(_)
+        | SuspendAction::SshReauthForTransfer { .. }
         | SuspendAction::RemoteEditLocal { .. }
         | SuspendAction::RemoteEditRemote { .. }
         | SuspendAction::RemoteSubshell { .. } => {}
@@ -2463,6 +2850,7 @@ async fn execute_suspend_flow(
         SuspendAction::BulkRename(_)
         | SuspendAction::Subshell
         | SuspendAction::SshInteractiveAuth(_)
+        | SuspendAction::SshReauthForTransfer { .. }
         | SuspendAction::RemoteEditLocal { .. }
         | SuspendAction::RemoteEditRemote { .. }
         | SuspendAction::RemoteSubshell { .. } => true,
@@ -2516,6 +2904,36 @@ async fn execute_suspend_flow(
             }
             return;
         }
+        SuspendAction::SshReauthForTransfer { session, pending } => {
+            let persist = app.config.ssh.control_persist;
+            restore_terminal(terminal);
+            let reauth_res = session.reestablish_master_interactive(persist);
+            let _ = reenter_terminal(terminal, app.config.mouse);
+            *input = TerminalInput::spawn();
+            *watch_deadline = None;
+
+            match reauth_res {
+                Ok(()) => {
+                    app.set_info(format!("Reconnecting SFTP on {}...", session.display_label()));
+                    let auth_tx = channels.transfer_auth_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = session.reopen_sftp_channel().await {
+                            let _ = auth_tx.send(TransferAuthEvent::Err(format!(
+                                "Failed to reopen SFTP channel: {e}"
+                            )));
+                            return;
+                        }
+                        run_transfer_auth_preflight(pending, persist, auth_tx).await;
+                    });
+                }
+                Err(err) => {
+                    app.op_in_progress = false;
+                    app.transfer = None;
+                    app.set_error(format!("{err}"));
+                }
+            }
+            return;
+        }
         SuspendAction::RemoteEditLocal {
             session,
             remote_path,
@@ -2539,6 +2957,7 @@ async fn execute_suspend_flow(
                     let after_bytes = std::fs::read(&local_path).ok();
                     if before_bytes != after_bytes {
                         let tx = channels.op_tx.clone();
+                        let prog_tx = channels.progress_tx.clone();
                         let name = remote_path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -2547,7 +2966,10 @@ async fn execute_suspend_flow(
                         app.op_in_progress = true;
                         app.set_info(format!("Uploading {name} to {host}..."));
                         tokio::spawn(async move {
-                            let res = match session.upload_file(&local_path, &remote_path).await {
+                            let res = match session
+                                .upload_file_with_progress(&local_path, &remote_path, Some(prog_tx))
+                                .await
+                            {
                                 Ok(_) => TaskResult::Ok {
                                     message: format!("Uploaded {name} to {host}"),
                                     select_path: Some(remote_path),
@@ -2745,163 +3167,379 @@ fn spawn_remote_fetch_for_local_tool(
     });
 }
 
-fn spawn_paste_operation(
-    app: &mut App,
-    clip: Clipboard,
-    op_tx: &mpsc::UnboundedSender<TaskResult>,
-) {
-    let dest_dir = app.cwd.clone();
-    let tx = op_tx.clone();
-    app.op_in_progress = true;
-    let dst_remote = app.remote.clone();
+fn spawn_paste_operation(app: &mut App, clip: Clipboard, channels: &Channels) {
+    let pending = PendingTransfer::Paste {
+        clip,
+        dest_dir: app.cwd.clone(),
+        dst_remote: app.remote.clone(),
+    };
+    start_or_preflight_transfer(app, pending, channels);
+}
 
-    match (clip.origin, dst_remote) {
-        (ClipboardOrigin::Local, None) => {
-            let sources = clip.paths;
-            let is_cut = clip.is_cut;
-            tokio::task::spawn_blocking(move || {
-                let result = if is_cut {
-                    match ops::move_entries(&sources, &dest_dir) {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Moved {n} item(s)"),
-                            select_path: None,
-                            clear_clipboard: true,
-                        },
-                        Err(e) => TaskResult::Err(format!("Move failed: {e}")),
-                    }
-                } else {
-                    match ops::copy_entries(&sources, &dest_dir) {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Copied {n} item(s)"),
-                            select_path: None,
-                            clear_clipboard: false,
-                        },
-                        Err(e) => TaskResult::Err(format!("Copy failed: {e}")),
-                    }
-                };
-                let _ = tx.send(result);
-            });
+fn start_or_preflight_transfer(app: &mut App, pending: PendingTransfer, channels: &Channels) {
+    let sessions = pending.involved_sessions();
+    if sessions.is_empty() {
+        app.op_in_progress = true;
+        execute_pending_transfer(app, pending, channels);
+        return;
+    }
+
+    app.op_in_progress = true;
+    let host_label = sessions[0].display_label();
+    let mut initial = TransferProgress::new(
+        TransferKind::Copy,
+        format!("SSH {host_label}"),
+        true,
+    );
+    initial.scanning = true;
+    app.transfer = Some(initial);
+
+    let persist = app.config.ssh.control_persist;
+    let auth_tx = channels.transfer_auth_tx.clone();
+    tokio::spawn(async move {
+        run_transfer_auth_preflight(pending, persist, auth_tx).await;
+    });
+}
+
+async fn run_transfer_auth_preflight(
+    pending: PendingTransfer,
+    control_persist: u64,
+    auth_tx: mpsc::UnboundedSender<TransferAuthEvent>,
+) {
+    for session in pending.involved_sessions() {
+        if session.check_master_alive().await {
+            continue;
         }
-        (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) if src_sess.id == dst_sess.id => {
-            let sources = clip.paths;
-            let is_cut = clip.is_cut;
-            tokio::spawn(async move {
-                let result = if is_cut {
-                    match dst_sess.move_remote_entries(&sources, &dest_dir).await {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Moved {n} remote item(s)"),
-                            select_path: None,
-                            clear_clipboard: true,
-                        },
-                        Err(e) => TaskResult::Err(format!("Remote move failed: {e}")),
-                    }
-                } else {
-                    match dst_sess.copy_remote_entries(&sources, &dest_dir).await {
-                        Ok(n) => TaskResult::Ok {
-                            message: format!("Copied {n} remote item(s)"),
-                            select_path: None,
-                            clear_clipboard: false,
-                        },
-                        Err(e) => TaskResult::Err(format!("Remote copy failed: {e}")),
-                    }
-                };
-                let _ = tx.send(result);
-            });
+        match session.reconnect_master_non_interactive(control_persist).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = auth_tx.send(TransferAuthEvent::NeedsInteractive { session, pending });
+                return;
+            }
+            Err(e) => {
+                let _ = auth_tx.send(TransferAuthEvent::Err(format!(
+                    "SSH session for {} disconnected: {e}",
+                    session.display_label()
+                )));
+                return;
+            }
         }
-        (ClipboardOrigin::Remote(src_sess), None) => {
-            // Remote -> Local download!
-            let sources = clip.paths;
-            let is_cut = clip.is_cut;
-            let label = src_sess.display_label();
-            tokio::spawn(async move {
-                let mut count = 0usize;
-                for src in &sources {
-                    let Some(name) = src.file_name() else {
-                        continue;
+    }
+    let _ = auth_tx.send(TransferAuthEvent::Ready(pending));
+}
+
+fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &Channels) {
+    let tx = channels.op_tx.clone();
+    let prog_tx = channels.progress_tx.clone();
+    app.op_in_progress = true;
+
+    match pending {
+        PendingTransfer::Drop {
+            sources,
+            kind,
+            dest_dir,
+            dst_remote,
+        } => {
+            if let Some(sess) = dst_remote {
+                tokio::spawn(async move {
+                    let result = match kind {
+                        DropTransferKind::Symlink => TaskResult::Err(
+                            "Cannot symlink local files directly onto remote host".into(),
+                        ),
+                        DropTransferKind::Copy | DropTransferKind::Move => {
+                            let is_move = matches!(kind, DropTransferKind::Move);
+                            let mut batch: Vec<(PathBuf, String)> =
+                                Vec::with_capacity(sources.len());
+                            let mut moved_sources: Vec<PathBuf> = Vec::new();
+                            for src in &sources {
+                                let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                                    continue;
+                                };
+                                let dst = sess.unique_remote_path(&dest_dir, name).await;
+                                batch.push((src.clone(), dst.to_string_lossy().into_owned()));
+                                moved_sources.push(src.clone());
+                            }
+                            let label = sess.display_label();
+                            let transport = format!("SSH → {label}");
+                            match sess
+                                .upload_batch_with_progress(
+                                    batch,
+                                    TransferKind::Upload,
+                                    transport,
+                                    Some(prog_tx),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let uploaded = moved_sources.len();
+                                    if is_move {
+                                        let _ = ops::delete_entries(&moved_sources);
+                                    }
+                                    TaskResult::Ok {
+                                        message: if is_move {
+                                            format!("Uploaded & moved {uploaded} item(s) to {label}")
+                                        } else {
+                                            format!("Uploaded {uploaded} item(s) to {label}")
+                                        },
+                                        select_path: None,
+                                        clear_clipboard: false,
+                                    }
+                                }
+                                Err(e) => TaskResult::Err(format!("Remote upload failed: {e}")),
+                            }
+                        }
                     };
-                    let local_dst = ops::unique_dest_path(&dest_dir, name);
-                    if let Err(e) = src_sess.download_recursive(src, &local_dst).await {
+                    let _ = tx.send(result);
+                });
+                return;
+            }
+            tokio::task::spawn_blocking(move || {
+                let result = match kind {
+                    DropTransferKind::Move => {
+                        match ops::move_entries_with_progress(&sources, &dest_dir, Some(prog_tx)) {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Moved {n} dropped item(s)"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Drop move failed: {e}")),
+                        }
+                    }
+                    DropTransferKind::Copy => {
+                        match ops::copy_entries_with_progress(&sources, &dest_dir, Some(prog_tx)) {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Copied {n} dropped item(s)"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Drop copy failed: {e}")),
+                        }
+                    }
+                    DropTransferKind::Symlink => match ops::symlink_entries(&sources, &dest_dir) {
+                        Ok(n) => TaskResult::Ok {
+                            message: format!("Linked {n} dropped item(s)"),
+                            select_path: None,
+                            clear_clipboard: false,
+                        },
+                        Err(e) => TaskResult::Err(format!("Drop symlink failed: {e}")),
+                    },
+                };
+                let _ = tx.send(result);
+            });
+        }
+        PendingTransfer::Paste {
+            clip,
+            dest_dir,
+            dst_remote,
+        } => match (clip.origin, dst_remote) {
+            (ClipboardOrigin::Local, None) => {
+                let sources = clip.paths;
+                let is_cut = clip.is_cut;
+                tokio::task::spawn_blocking(move || {
+                    let result = if is_cut {
+                        match ops::move_entries_with_progress(&sources, &dest_dir, Some(prog_tx)) {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Moved {n} item(s)"),
+                                select_path: None,
+                                clear_clipboard: true,
+                            },
+                            Err(e) => TaskResult::Err(format!("Move failed: {e}")),
+                        }
+                    } else {
+                        match ops::copy_entries_with_progress(&sources, &dest_dir, Some(prog_tx)) {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Copied {n} item(s)"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Copy failed: {e}")),
+                        }
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+            (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) if src_sess.id == dst_sess.id => {
+                let sources = clip.paths;
+                let is_cut = clip.is_cut;
+                let label = dst_sess.display_label();
+                tokio::spawn(async move {
+                    let result = if is_cut {
+                        let mut p = TransferProgress::new(
+                            TransferKind::RemoteMove,
+                            format!("SSH {label}"),
+                            true,
+                        );
+                        p.files_total = sources.len();
+                        let _ = prog_tx.send(p);
+                        match dst_sess.move_remote_entries(&sources, &dest_dir).await {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Moved {n} remote item(s) on {label}"),
+                                select_path: None,
+                                clear_clipboard: true,
+                            },
+                            Err(e) => TaskResult::Err(format!("Remote move failed: {e}")),
+                        }
+                    } else {
+                        match dst_sess
+                            .copy_remote_entries_with_progress(&sources, &dest_dir, Some(prog_tx))
+                            .await
+                        {
+                            Ok(n) => TaskResult::Ok {
+                                message: format!("Copied {n} remote item(s) on {label}"),
+                                select_path: None,
+                                clear_clipboard: false,
+                            },
+                            Err(e) => TaskResult::Err(format!("Remote copy failed: {e}")),
+                        }
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+            (ClipboardOrigin::Remote(src_sess), None) => {
+                // Remote -> Local download!
+                let sources = clip.paths;
+                let is_cut = clip.is_cut;
+                let label = src_sess.display_label();
+                tokio::spawn(async move {
+                    let mut batch: Vec<(String, PathBuf)> = Vec::with_capacity(sources.len());
+                    let mut transferred_sources: Vec<PathBuf> = Vec::new();
+                    for src in &sources {
+                        let Some(name) = src.file_name() else {
+                            continue;
+                        };
+                        let local_dst = ops::unique_dest_path(&dest_dir, name);
+                        batch.push((src.to_string_lossy().into_owned(), local_dst));
+                        transferred_sources.push(src.clone());
+                    }
+                    let transport = format!("SSH ← {label}");
+                    if let Err(e) = src_sess
+                        .download_batch_with_progress(
+                            batch,
+                            TransferKind::Download,
+                            transport,
+                            Some(prog_tx),
+                        )
+                        .await
+                    {
                         let _ = tx.send(TaskResult::Err(format!("Download failed: {e}")));
                         return;
                     }
+                    let count = transferred_sources.len();
                     if is_cut {
-                        let _ = src_sess.delete_entries(std::slice::from_ref(src)).await;
+                        let _ = src_sess.delete_entries(&transferred_sources).await;
                     }
-                    count += 1;
-                }
-                let verb = if is_cut { "Moved" } else { "Downloaded" };
-                let _ = tx.send(TaskResult::Ok {
-                    message: format!("{verb} {count} item(s) from {label}"),
-                    select_path: None,
-                    clear_clipboard: is_cut,
+                    let verb = if is_cut { "Moved" } else { "Downloaded" };
+                    let _ = tx.send(TaskResult::Ok {
+                        message: format!("{verb} {count} item(s) from {label}"),
+                        select_path: None,
+                        clear_clipboard: is_cut,
+                    });
                 });
-            });
-        }
-        (ClipboardOrigin::Local, Some(dst_sess)) => {
-            // Local -> Remote upload!
-            let sources = clip.paths;
-            let is_cut = clip.is_cut;
-            let label = dst_sess.display_label();
-            tokio::spawn(async move {
-                let mut count = 0usize;
-                for src in &sources {
-                    let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let remote_dst = dst_sess.unique_remote_path(&dest_dir, name).await;
-                    if let Err(e) = dst_sess.upload_recursive(src, &remote_dst).await {
+            }
+            (ClipboardOrigin::Local, Some(dst_sess)) => {
+                // Local -> Remote upload!
+                let sources = clip.paths;
+                let is_cut = clip.is_cut;
+                let label = dst_sess.display_label();
+                tokio::spawn(async move {
+                    let mut batch: Vec<(PathBuf, String)> = Vec::with_capacity(sources.len());
+                    let mut transferred_sources: Vec<PathBuf> = Vec::new();
+                    for src in &sources {
+                        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let remote_dst = dst_sess.unique_remote_path(&dest_dir, name).await;
+                        batch.push((src.clone(), remote_dst.to_string_lossy().into_owned()));
+                        transferred_sources.push(src.clone());
+                    }
+                    let transport = format!("SSH → {label}");
+                    if let Err(e) = dst_sess
+                        .upload_batch_with_progress(
+                            batch,
+                            TransferKind::Upload,
+                            transport,
+                            Some(prog_tx),
+                        )
+                        .await
+                    {
                         let _ = tx.send(TaskResult::Err(format!("Upload failed: {e}")));
                         return;
                     }
+                    let count = transferred_sources.len();
                     if is_cut {
-                        let _ = ops::delete_entries(std::slice::from_ref(src));
+                        let _ = ops::delete_entries(&transferred_sources);
                     }
-                    count += 1;
-                }
-                let verb = if is_cut { "Moved" } else { "Uploaded" };
-                let _ = tx.send(TaskResult::Ok {
-                    message: format!("{verb} {count} item(s) to {label}"),
-                    select_path: None,
-                    clear_clipboard: is_cut,
+                    let verb = if is_cut { "Moved" } else { "Uploaded" };
+                    let _ = tx.send(TaskResult::Ok {
+                        message: format!("{verb} {count} item(s) to {label}"),
+                        select_path: None,
+                        clear_clipboard: is_cut,
+                    });
                 });
-            });
-        }
-        (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) => {
-            // Remote A -> Remote B transfer via local temp staging.
-            let sources = clip.paths;
-            let is_cut = clip.is_cut;
-            tokio::spawn(async move {
-                let Ok(stage) = tempfile::TempDir::new() else {
-                    let _ = tx.send(TaskResult::Err("Failed to create temp staging dir".into()));
-                    return;
-                };
-                let mut count = 0usize;
-                for src in &sources {
-                    let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-                        continue;
+            }
+            (ClipboardOrigin::Remote(src_sess), Some(dst_sess)) => {
+                // Remote A -> Remote B transfer via local temp staging.
+                let sources = clip.paths;
+                let is_cut = clip.is_cut;
+                let src_label = src_sess.display_label();
+                let dst_label = dst_sess.display_label();
+                tokio::spawn(async move {
+                    let Ok(stage) = tempfile::TempDir::new() else {
+                        let _ = tx.send(TaskResult::Err("Failed to create temp staging dir".into()));
+                        return;
                     };
-                    let staged = stage.path().join(name);
-                    if let Err(e) = src_sess.download_recursive(src, &staged).await {
-                        let _ =
-                            tx.send(TaskResult::Err(format!("Cross-host download failed: {e}")));
+                    let mut dl_batch: Vec<(String, PathBuf)> = Vec::with_capacity(sources.len());
+                    let mut ul_batch: Vec<(PathBuf, String)> = Vec::with_capacity(sources.len());
+                    let mut transferred_sources: Vec<PathBuf> = Vec::new();
+                    for src in &sources {
+                        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let staged = stage.path().join(name);
+                        let remote_dst = dst_sess.unique_remote_path(&dest_dir, name).await;
+                        dl_batch.push((src.to_string_lossy().into_owned(), staged.clone()));
+                        ul_batch.push((staged, remote_dst.to_string_lossy().into_owned()));
+                        transferred_sources.push(src.clone());
+                    }
+                    if let Err(e) = src_sess
+                        .download_batch_with_progress(
+                            dl_batch,
+                            TransferKind::CrossHost,
+                            format!("SSH ← {src_label}"),
+                            Some(prog_tx.clone()),
+                        )
+                        .await
+                    {
+                        let _ = tx.send(TaskResult::Err(format!(
+                            "Cross-host download failed: {e}"
+                        )));
                         return;
                     }
-                    let remote_dst = dst_sess.unique_remote_path(&dest_dir, name).await;
-                    if let Err(e) = dst_sess.upload_recursive(&staged, &remote_dst).await {
+                    if let Err(e) = dst_sess
+                        .upload_batch_with_progress(
+                            ul_batch,
+                            TransferKind::CrossHost,
+                            format!("SSH → {dst_label}"),
+                            Some(prog_tx),
+                        )
+                        .await
+                    {
                         let _ = tx.send(TaskResult::Err(format!("Cross-host upload failed: {e}")));
                         return;
                     }
+                    let count = transferred_sources.len();
                     if is_cut {
-                        let _ = src_sess.delete_entries(std::slice::from_ref(src)).await;
+                        let _ = src_sess.delete_entries(&transferred_sources).await;
                     }
-                    count += 1;
-                }
-                let _ = tx.send(TaskResult::Ok {
-                    message: format!("Transferred {count} item(s) between hosts"),
-                    select_path: None,
-                    clear_clipboard: is_cut,
+                    let _ = tx.send(TaskResult::Ok {
+                        message: format!(
+                            "Transferred {count} item(s) from {src_label} to {dst_label}"
+                        ),
+                        select_path: None,
+                        clear_clipboard: is_cut,
+                    });
                 });
-            });
-        }
+            }
+        },
     }
 }

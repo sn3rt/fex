@@ -184,6 +184,10 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
         InputMode::Prompt { .. } | InputMode::Filter(_) => map_prompt_key(key),
         InputMode::FuzzyFind(_) => map_fuzzy_key(key),
         InputMode::SshConnect(_) => map_ssh_key(key),
+        InputMode::Hover { .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'K') | KeyCode::Enter => Action::CancelModal,
+            _ => Action::None,
+        },
         InputMode::Help => match key.code {
             KeyCode::Esc | KeyCode::Char('?' | 'q') => Action::CancelModal,
             _ => Action::None,

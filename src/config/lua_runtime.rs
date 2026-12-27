@@ -11,15 +11,16 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::config::{
     BarConfig, BarItem, BarSlot, BarSlotId, CliOverrides, Config, DragCommand, IconConfig,
-    ListConfig, PreviewConfig, ProjectConfig, SshConfig, StyledSegment, ThemeConfig,
-    TitleAlignment, UiConfig, color_to_lua_string, default_config_root, executable_on_path,
-    parse_bar_position, parse_bar_widget, parse_border_style, parse_color, parse_dir_size_mode,
-    parse_drop_action, parse_line_number_mode, parse_list_column, parse_pane_kind,
-    parse_sidebar_side, parse_sort_mode, parse_ssh_edit_mode, parse_theme_color_ref,
-    parse_title_alignment,
+    ListConfig, LspServerConfig, PreviewConfig, ProjectConfig, SshConfig, StyledSegment,
+    SyntaxColorConfig, ThemeConfig, TitleAlignment, UiConfig, color_to_lua_string,
+    default_config_root, executable_on_path, parse_bar_position, parse_bar_widget,
+    parse_border_style, parse_color, parse_dir_size_mode, parse_drop_action,
+    parse_line_number_mode, parse_list_column, parse_pane_kind, parse_sidebar_side,
+    parse_sort_mode, parse_ssh_edit_mode, parse_theme_color_ref, parse_title_alignment,
 };
 use crate::fs_entry::{FileEntry, FileKind, format_permissions, format_time};
 use crate::input::Action;
+use crate::ops::TransferProgress;
 
 #[derive(Debug, Clone)]
 pub enum LuaHostCommand {
@@ -27,7 +28,48 @@ pub enum LuaHostCommand {
     Notify(String),
     NotifyError(String),
     Action(Action),
+    OpenBuffer(PathBuf),
+    ToggleProjectMode,
+    SaveBuffer(Option<PathBuf>),
+    CloseBuffer(bool),
+    EditorCommand(String),
+    FocusSidebar,
+    FocusEditor,
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorKeyHookOutcome {
+    Pass,
+    Handled,
+    NamedAction(String),
+    EditorCmd(String),
+}
+
+pub struct EditorBufferInfo<'a> {
+    pub name: String,
+    pub path: Option<&'a Path>,
+    pub remote_path: Option<&'a Path>,
+    pub dirty: bool,
+    pub line: usize,
+    pub col: usize,
+    pub lines: usize,
+    pub syntax: &'a str,
+}
+
+impl<'a> EditorBufferInfo<'a> {
+    pub fn from_buffer(buf: &'a crate::editor::Buffer) -> Self {
+        Self {
+            name: buf.display_name(),
+            path: buf.path.as_deref(),
+            remote_path: buf.remote.as_ref().map(|r| r.remote_path.as_path()),
+            dirty: buf.dirty,
+            line: buf.cursor.line + 1,
+            col: buf.cursor.col + 1,
+            lines: buf.line_count(),
+            syntax: buf.syntax_name(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +103,7 @@ pub struct BarContext<'a> {
     pub index: Option<usize>,
     pub marked_count: usize,
     pub busy: bool,
+    pub transfer: Option<&'a TransferProgress>,
     pub clipboard_mode: Option<&'static str>,
     pub clipboard_count: usize,
     pub status_text: Option<&'a str>,
@@ -231,7 +274,16 @@ impl LuaRuntime {
         let on = self.lua.create_table()?;
         let handlers = self.lua.create_table()?;
 
-        for event_name in ["cd", "select", "open", "key", "mode_change"] {
+        for event_name in [
+            "cd",
+            "select",
+            "open",
+            "key",
+            "mode_change",
+            "editor_key",
+            "buf_open",
+            "buf_save",
+        ] {
             let list = self.lua.create_table()?;
             handlers.set(event_name, list.clone())?;
 
@@ -249,12 +301,21 @@ impl LuaRuntime {
         on.set("_handlers", handlers)?;
         fex.set("on", on)?;
         fex.set("keys", keys)?;
+        let editor_keys = self.lua.create_table()?;
+        editor_keys.set("normal", self.lua.create_table()?)?;
+        editor_keys.set("insert", self.lua.create_table()?)?;
+        editor_keys.set("visual", self.lua.create_table()?)?;
+        fex.set("editor_keys", editor_keys)?;
         fex.set("openers", openers)?;
+        fex.set("preview", self.lua.create_table()?)?;
+        fex.set("theme", self.lua.create_table()?)?;
         fex.set("ui", self.lua.create_table()?)?;
         fex.set("header", self.lua.create_table()?)?;
         fex.set("status", self.lua.create_table()?)?;
         fex.set("ssh", self.lua.create_table()?)?;
         fex.set("project", self.lua.create_table()?)?;
+        fex.set("syntax", self.lua.create_table()?)?;
+        fex.set("lsp", self.lua.create_table()?)?;
 
         // Host commands that Lua callbacks can invoke to drive fex.
         let cmds_cd = Rc::clone(&self.pending_commands);
@@ -305,6 +366,83 @@ impl LuaRuntime {
             "quit",
             self.lua.create_function(move |_, ()| {
                 cmds_quit.borrow_mut().push(LuaHostCommand::Quit);
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_open_buf = Rc::clone(&self.pending_commands);
+        fex.set(
+            "open_buffer",
+            self.lua.create_function(move |_, path: String| {
+                cmds_open_buf
+                    .borrow_mut()
+                    .push(LuaHostCommand::OpenBuffer(expand_tilde(&path)));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_toggle_proj = Rc::clone(&self.pending_commands);
+        fex.set(
+            "toggle_project_mode",
+            self.lua.create_function(move |_, ()| {
+                cmds_toggle_proj
+                    .borrow_mut()
+                    .push(LuaHostCommand::ToggleProjectMode);
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_save = Rc::clone(&self.pending_commands);
+        fex.set(
+            "save_buffer",
+            self.lua.create_function(move |_, path: Option<String>| {
+                cmds_save
+                    .borrow_mut()
+                    .push(LuaHostCommand::SaveBuffer(path.map(|p| expand_tilde(&p))));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_close = Rc::clone(&self.pending_commands);
+        fex.set(
+            "close_buffer",
+            self.lua.create_function(move |_, force: Option<bool>| {
+                cmds_close
+                    .borrow_mut()
+                    .push(LuaHostCommand::CloseBuffer(force.unwrap_or(false)));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_ed_cmd = Rc::clone(&self.pending_commands);
+        fex.set(
+            "editor_cmd",
+            self.lua.create_function(move |_, cmd: String| {
+                cmds_ed_cmd
+                    .borrow_mut()
+                    .push(LuaHostCommand::EditorCommand(cmd));
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_focus_side = Rc::clone(&self.pending_commands);
+        fex.set(
+            "focus_sidebar",
+            self.lua.create_function(move |_, ()| {
+                cmds_focus_side
+                    .borrow_mut()
+                    .push(LuaHostCommand::FocusSidebar);
+                Ok(())
+            })?,
+        )?;
+
+        let cmds_focus_ed = Rc::clone(&self.pending_commands);
+        fex.set(
+            "focus_editor",
+            self.lua.create_function(move |_, ()| {
+                cmds_focus_ed
+                    .borrow_mut()
+                    .push(LuaHostCommand::FocusEditor);
                 Ok(())
             })?,
         )?;
@@ -549,6 +687,12 @@ impl LuaRuntime {
         if let Value::Table(project_tbl) = fex.get::<Value>("project")? {
             read_project_config(&project_tbl, &mut config.project, &mut self.startup_warnings)?;
         }
+        if let Value::Table(syntax_tbl) = fex.get::<Value>("syntax")? {
+            read_syntax_config(&syntax_tbl, &mut config.syntax, &mut self.startup_warnings)?;
+        }
+        if let Value::Table(lsp_tbl) = fex.get::<Value>("lsp")? {
+            read_lsp_config(&lsp_tbl, &mut config.lsp, &mut self.startup_warnings)?;
+        }
 
         Ok(())
     }
@@ -642,6 +786,170 @@ impl LuaRuntime {
             }
         }
         errors
+    }
+
+    pub fn dispatch_buf_open(&self, info: &EditorBufferInfo<'_>) -> Vec<String> {
+        self.dispatch_buf_event("buf_open", info)
+    }
+
+    pub fn dispatch_buf_save(&self, info: &EditorBufferInfo<'_>) -> Vec<String> {
+        self.dispatch_buf_event("buf_save", info)
+    }
+
+    fn dispatch_buf_event(&self, event_name: &str, info: &EditorBufferInfo<'_>) -> Vec<String> {
+        let mut errors = Vec::new();
+        let Ok(handlers) = self.event_handlers(event_name) else {
+            return errors;
+        };
+        if handlers.is_empty() {
+            return errors;
+        }
+        let Ok(ev) = self.build_buffer_table(info) else {
+            return errors;
+        };
+        for (idx, func) in handlers.into_iter().enumerate() {
+            if let Err(err) = func.call::<Value>(ev.clone()) {
+                errors.push(format!("on.{event_name} #{}: {err}", idx + 1));
+            }
+        }
+        errors
+    }
+
+    pub fn dispatch_editor_key(
+        &self,
+        key: KeyEvent,
+        mode_bucket: &str,
+        cwd: &Path,
+        project_root: Option<&Path>,
+        buf: Option<&EditorBufferInfo<'_>>,
+    ) -> (EditorKeyHookOutcome, Vec<String>) {
+        let mut errors = Vec::new();
+        let key_name = format_key_event(key);
+        if key_name.is_empty() {
+            return (EditorKeyHookOutcome::Pass, errors);
+        }
+
+        // 1. Repeatable fex.on.editor_key handlers (nil = pass, table = override).
+        if let Ok(handlers) = self.event_handlers("editor_key")
+            && !handlers.is_empty()
+            && let Ok(ev) =
+                self.build_editor_key_table(key, &key_name, mode_bucket, cwd, project_root, buf)
+        {
+            for (idx, func) in handlers.into_iter().enumerate() {
+                match func.call::<Value>(ev.clone()) {
+                    Ok(Value::Nil) => {}
+                    Ok(Value::Table(tbl)) => {
+                        if let Some(outcome) = parse_editor_key_hook_table(&tbl) {
+                            return (outcome, errors);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => errors.push(format!("on.editor_key #{}: {err}", idx + 1)),
+                }
+            }
+        }
+
+        // 2. Mode-scoped keyed map fex.editor_keys[mode_bucket][key_name].
+        if let Ok(fex) = self.fex_module()
+            && let Ok(ed_keys) = fex.get::<Table>("editor_keys")
+            && let Ok(mode_tbl) = ed_keys.get::<Table>(mode_bucket)
+            && let Ok(val) = mode_tbl.get::<Value>(key_name.as_str())
+        {
+            match val {
+                Value::Nil => {}
+                Value::String(s) => {
+                    if let Ok(raw) = s.to_str() {
+                        let trimmed = raw.trim();
+                        if let Some(cmd) = trimmed.strip_prefix(':') {
+                            return (EditorKeyHookOutcome::EditorCmd(cmd.to_string()), errors);
+                        }
+                        return (
+                            EditorKeyHookOutcome::NamedAction(trimmed.to_string()),
+                            errors,
+                        );
+                    }
+                }
+                Value::Function(func) => {
+                    if let Ok(ev) = self.build_editor_key_table(
+                        key,
+                        &key_name,
+                        mode_bucket,
+                        cwd,
+                        project_root,
+                        buf,
+                    ) {
+                        match func.call::<Value>(ev) {
+                            Ok(Value::Table(tbl)) => {
+                                if matches!(tbl.get::<Value>("pass"), Ok(Value::Boolean(true))) {
+                                    return (EditorKeyHookOutcome::Pass, errors);
+                                }
+                                if let Some(outcome) = parse_editor_key_hook_table(&tbl) {
+                                    return (outcome, errors);
+                                }
+                                return (EditorKeyHookOutcome::Handled, errors);
+                            }
+                            Ok(_) => return (EditorKeyHookOutcome::Handled, errors),
+                            Err(err) => {
+                                errors.push(format!(
+                                    "editor_keys.{mode_bucket}['{key_name}']: {err}"
+                                ));
+                                return (EditorKeyHookOutcome::Handled, errors);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    errors.push(format!(
+                        "editor_keys.{mode_bucket}['{key_name}']: expected function or action string"
+                    ));
+                    return (EditorKeyHookOutcome::Handled, errors);
+                }
+            }
+        }
+
+        (EditorKeyHookOutcome::Pass, errors)
+    }
+
+    fn build_buffer_table(&self, info: &EditorBufferInfo<'_>) -> mlua::Result<Table> {
+        let tbl = self.lua.create_table()?;
+        tbl.set("name", info.name.as_str())?;
+        if let Some(p) = info.path {
+            tbl.set("path", p.to_string_lossy().into_owned())?;
+        }
+        if let Some(rp) = info.remote_path {
+            tbl.set("remote_path", rp.to_string_lossy().into_owned())?;
+        }
+        tbl.set("dirty", info.dirty)?;
+        tbl.set("line", info.line)?;
+        tbl.set("col", info.col)?;
+        tbl.set("lines", info.lines)?;
+        tbl.set("syntax", info.syntax)?;
+        Ok(tbl)
+    }
+
+    fn build_editor_key_table(
+        &self,
+        key: KeyEvent,
+        key_name: &str,
+        mode_bucket: &str,
+        cwd: &Path,
+        project_root: Option<&Path>,
+        buf: Option<&EditorBufferInfo<'_>>,
+    ) -> mlua::Result<Table> {
+        let tbl = self.lua.create_table()?;
+        tbl.set("key", key_name)?;
+        tbl.set("mode", mode_bucket)?;
+        tbl.set("ctrl", key.modifiers.contains(KeyModifiers::CONTROL))?;
+        tbl.set("alt", key.modifiers.contains(KeyModifiers::ALT))?;
+        tbl.set("shift", key.modifiers.contains(KeyModifiers::SHIFT))?;
+        tbl.set("cwd", cwd.to_string_lossy().into_owned())?;
+        if let Some(root) = project_root {
+            tbl.set("project_root", root.to_string_lossy().into_owned())?;
+        }
+        if let Some(info) = buf {
+            tbl.set("buffer", self.build_buffer_table(info)?)?;
+        }
+        Ok(tbl)
     }
 
     pub fn dispatch_key(
@@ -855,6 +1163,28 @@ fn parse_key_hook_table(tbl: &Table) -> Option<KeyHookOutcome> {
     None
 }
 
+fn parse_editor_key_hook_table(tbl: &Table) -> Option<EditorKeyHookOutcome> {
+    if let Ok(Value::String(cmd)) = tbl.get::<Value>("command")
+        && let Ok(raw) = cmd.to_str()
+    {
+        let trimmed = raw.trim().strip_prefix(':').unwrap_or(raw.trim());
+        return Some(EditorKeyHookOutcome::EditorCmd(trimmed.to_string()));
+    }
+    if let Ok(Value::String(act)) = tbl.get::<Value>("action")
+        && let Ok(raw) = act.to_str()
+    {
+        let trimmed = raw.trim();
+        if let Some(cmd) = trimmed.strip_prefix(':') {
+            return Some(EditorKeyHookOutcome::EditorCmd(cmd.to_string()));
+        }
+        return Some(EditorKeyHookOutcome::NamedAction(trimmed.to_string()));
+    }
+    if let Ok(Value::Boolean(true)) = tbl.get::<Value>("handled") {
+        return Some(EditorKeyHookOutcome::Handled);
+    }
+    None
+}
+
 fn parse_open_hook_table(tbl: &Table, entry: &FileEntry) -> Option<OpenHookOutcome> {
     if let Ok(Value::Boolean(true)) = tbl.get::<Value>("handled") {
         return Some(OpenHookOutcome::Handled);
@@ -1056,6 +1386,141 @@ fn read_project_config(
     }
     if let Value::Boolean(b) = tbl.get::<Value>("expand_tabs")? {
         project.expand_tabs = b;
+    }
+    Ok(())
+}
+
+fn read_syntax_config(
+    tbl: &Table,
+    syntax: &mut SyntaxColorConfig,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let mut read_slot = |keys: &[&str], slot: &mut Option<crate::config::ThemeColorRef>| -> Result<()> {
+        for &k in keys {
+            if let Value::String(s) = tbl.get::<Value>(k)? {
+                let raw = s.to_str()?;
+                if let Some(c) = parse_theme_color_ref(&raw) {
+                    *slot = Some(c);
+                } else {
+                    warnings.push(format!("invalid fex.syntax.{k} color '{raw}'"));
+                }
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    read_slot(&["fg"], &mut syntax.fg)?;
+    read_slot(&["comment", "comments"], &mut syntax.comment)?;
+    read_slot(&["keyword", "keywords"], &mut syntax.keyword)?;
+    read_slot(&["string", "strings"], &mut syntax.string)?;
+    read_slot(&["number", "numbers"], &mut syntax.number)?;
+    read_slot(&["constant", "constants"], &mut syntax.constant)?;
+    read_slot(&["func", "function", "functions"], &mut syntax.func)?;
+    read_slot(&["type", "types"], &mut syntax.type_name)?;
+    read_slot(&["variable", "variables"], &mut syntax.variable)?;
+    read_slot(&["operator", "operators"], &mut syntax.operator)?;
+    read_slot(&["property", "properties", "field"], &mut syntax.property)?;
+    read_slot(&["macro", "macros", "attribute"], &mut syntax.macro_name)?;
+    read_slot(&["punctuation"], &mut syntax.punctuation)?;
+    Ok(())
+}
+
+fn default_extensions_for_lang(lang: &str) -> Vec<String> {
+    match lang.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => vec!["rs".into()],
+        "lua" => vec!["lua".into()],
+        "nix" => vec!["nix".into()],
+        "python" | "py" => vec!["py".into(), "pyi".into()],
+        "typescript" | "ts" => vec!["ts".into(), "tsx".into(), "mts".into(), "cts".into()],
+        "javascript" | "js" => vec!["js".into(), "jsx".into(), "mjs".into(), "cjs".into()],
+        "c" => vec!["c".into(), "h".into()],
+        "cpp" | "c++" => vec!["cpp".into(), "cc".into(), "cxx".into(), "hpp".into(), "hh".into()],
+        "go" => vec!["go".into()],
+        "zig" => vec!["zig".into()],
+        "json" => vec!["json".into(), "jsonc".into()],
+        "toml" => vec!["toml".into()],
+        "bash" | "sh" => vec!["sh".into(), "bash".into()],
+        "html" => vec!["html".into(), "htm".into()],
+        "css" => vec!["css".into(), "scss".into()],
+        other => vec![other.to_string()],
+    }
+}
+
+fn default_root_markers_for_lang(lang: &str) -> Vec<String> {
+    match lang.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => vec!["Cargo.toml".into(), ".git".into()],
+        "nix" => vec!["flake.nix".into(), ".git".into()],
+        "python" | "py" => vec!["pyproject.toml".into(), "setup.py".into(), ".git".into()],
+        "typescript" | "ts" | "javascript" | "js" => vec!["tsconfig.json".into(), "package.json".into(), ".git".into()],
+        "go" => vec!["go.mod".into(), ".git".into()],
+        "lua" => vec![".luarc.json".into(), ".git".into()],
+        _ => vec![".git".into()],
+    }
+}
+
+fn read_lsp_config(
+    tbl: &Table,
+    lsp: &mut std::collections::HashMap<String, LspServerConfig>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    for pair in tbl.pairs::<String, Value>() {
+        let (lang, val) = pair?;
+        let Value::Table(srv) = val else {
+            continue;
+        };
+        let mut cmd = Vec::new();
+        match srv.get::<Value>("cmd")? {
+            Value::String(s) => {
+                let prog = s.to_str()?.trim().to_string();
+                if !prog.is_empty() {
+                    cmd.push(prog);
+                }
+            }
+            Value::Table(cmd_tbl) => {
+                for item in cmd_tbl.sequence_values::<String>().flatten() {
+                    if !item.trim().is_empty() {
+                        cmd.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if cmd.is_empty() {
+            warnings.push(format!("fex.lsp.{lang}: missing 'cmd'"));
+            continue;
+        }
+        let mut extensions = Vec::new();
+        if let Value::Table(ext_tbl) = srv.get::<Value>("extensions")? {
+            for ext in ext_tbl.sequence_values::<String>().flatten() {
+                let cleaned = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !cleaned.is_empty() {
+                    extensions.push(cleaned);
+                }
+            }
+        }
+        if extensions.is_empty() {
+            extensions = default_extensions_for_lang(&lang);
+        }
+        let mut root_markers = Vec::new();
+        if let Value::Table(rm_tbl) = srv.get::<Value>("root_markers")? {
+            for marker in rm_tbl.sequence_values::<String>().flatten() {
+                if !marker.trim().is_empty() {
+                    root_markers.push(marker);
+                }
+            }
+        }
+        if root_markers.is_empty() {
+            root_markers = default_root_markers_for_lang(&lang);
+        }
+        lsp.insert(
+            lang.to_ascii_lowercase(),
+            LspServerConfig {
+                cmd,
+                extensions,
+                root_markers,
+            },
+        );
     }
     Ok(())
 }
@@ -1473,6 +1938,23 @@ fn build_bar_context_table(lua: &Lua, ctx: &BarContext<'_>) -> mlua::Result<Tabl
     tbl.set("index_label", index_label)?;
     tbl.set("marked_count", ctx.marked_count)?;
     tbl.set("busy", ctx.busy)?;
+    if let Some(tr) = ctx.transfer {
+        let tr_tbl = lua.create_table()?;
+        tr_tbl.set("kind", tr.kind.lua_name())?;
+        tr_tbl.set("transport", tr.transport.as_str())?;
+        tr_tbl.set("is_ssh", tr.is_ssh)?;
+        tr_tbl.set("scanning", tr.scanning)?;
+        tr_tbl.set("current_item", tr.current_item.as_str())?;
+        tr_tbl.set("files_done", tr.files_done)?;
+        tr_tbl.set("files_total", tr.files_total)?;
+        tr_tbl.set("bytes_done", tr.bytes_done)?;
+        tr_tbl.set("bytes_total", tr.bytes_total)?;
+        if let Some(pct) = tr.percent() {
+            tr_tbl.set("percent", pct)?;
+        }
+        tr_tbl.set("label", tr.compact_status())?;
+        tbl.set("transfer", tr_tbl)?;
+    }
 
     if let Some(mode) = ctx.clipboard_mode
         && ctx.clipboard_count > 0
@@ -2385,6 +2867,7 @@ end
             index: Some(1),
             marked_count: 0,
             busy: false,
+            transfer: None,
             clipboard_mode: None,
             clipboard_count: 0,
             status_text: None,
@@ -2479,6 +2962,7 @@ end
             index: Some(0),
             marked_count: 0,
             busy: false,
+            transfer: None,
             clipboard_mode: None,
             clipboard_count: 0,
             status_text: None,
@@ -2575,6 +3059,7 @@ end
             index: Some(0),
             marked_count: 0,
             busy: false,
+            transfer: None,
             clipboard_mode: None,
             clipboard_count: 0,
             status_text: None,
@@ -2593,5 +3078,189 @@ end
         let segs = eval.eval_slot(BarSlotId::StatusLeft, &ctx).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "insert:main.rs:42");
+    }
+
+    #[test]
+    fn dispatches_editor_keys_buf_events_and_editor_host_commands() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r##"
+local fex = require("fex")
+
+fex.editor_keys.normal["f2"] = "save"
+fex.editor_keys.normal["alt-q"] = ":wq"
+fex.editor_keys.insert["f3"] = function(ev)
+  fex.save_buffer()
+  fex.notify("saved:" .. ev.mode .. ":" .. ev.buffer.name)
+end
+fex.editor_keys.visual["f4"] = function()
+  return { pass = true }
+end
+
+fex.on.editor_key(function(ev)
+  if ev.key == "f9" then
+    return { command = ":noh" }
+  end
+end)
+
+fex.on.buf_open(function(buf)
+  fex.notify("open:" .. buf.name .. ":" .. buf.syntax)
+end)
+
+fex.on.buf_save(function(buf)
+  fex.notify("save:" .. buf.name .. ":" .. tostring(buf.line))
+end)
+
+fex.keys["f6"] = function()
+  fex.open_buffer("README.md")
+  fex.editor_cmd("10")
+end
+"##,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, _) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
+
+        let sample_path = dir.path().join("demo.rs");
+        let buf_info = EditorBufferInfo {
+            name: "demo.rs".to_string(),
+            path: Some(sample_path.as_path()),
+            remote_path: None,
+            dirty: true,
+            line: 12,
+            col: 4,
+            lines: 80,
+            syntax: "Rust",
+        };
+
+        // Named action string in normal mode.
+        let (out, errs) = rt.dispatch_editor_key(
+            key(KeyCode::F(2), KeyModifiers::NONE),
+            "normal",
+            dir.path(),
+            Some(dir.path()),
+            Some(&buf_info),
+        );
+        assert!(errs.is_empty());
+        assert_eq!(out, EditorKeyHookOutcome::NamedAction("save".to_string()));
+
+        // Ex command string in normal mode.
+        let (out, errs) = rt.dispatch_editor_key(
+            key(KeyCode::Char('q'), KeyModifiers::ALT),
+            "normal",
+            dir.path(),
+            Some(dir.path()),
+            Some(&buf_info),
+        );
+        assert!(errs.is_empty());
+        assert_eq!(out, EditorKeyHookOutcome::EditorCmd("wq".to_string()));
+
+        // Lua function in insert mode queues host commands.
+        let (out, errs) = rt.dispatch_editor_key(
+            key(KeyCode::F(3), KeyModifiers::NONE),
+            "insert",
+            dir.path(),
+            Some(dir.path()),
+            Some(&buf_info),
+        );
+        assert!(errs.is_empty());
+        assert_eq!(out, EditorKeyHookOutcome::Handled);
+        let cmds = rt.drain_commands();
+        assert!(matches!(cmds.first(), Some(LuaHostCommand::SaveBuffer(None))));
+        assert!(matches!(
+            cmds.get(1),
+            Some(LuaHostCommand::Notify(msg)) if msg == "saved:insert:demo.rs"
+        ));
+
+        // Returning `{ pass = true }` lets built-in editor key handler run.
+        let (out, errs) = rt.dispatch_editor_key(
+            key(KeyCode::F(4), KeyModifiers::NONE),
+            "visual",
+            dir.path(),
+            Some(dir.path()),
+            Some(&buf_info),
+        );
+        assert!(errs.is_empty());
+        assert_eq!(out, EditorKeyHookOutcome::Pass);
+
+        // Repeatable fex.on.editor_key interceptor runs first.
+        let (out, errs) = rt.dispatch_editor_key(
+            key(KeyCode::F(9), KeyModifiers::NONE),
+            "normal",
+            dir.path(),
+            Some(dir.path()),
+            Some(&buf_info),
+        );
+        assert!(errs.is_empty());
+        assert_eq!(out, EditorKeyHookOutcome::EditorCmd("noh".to_string()));
+
+        // buf_open and buf_save lifecycle hooks.
+        assert!(rt.dispatch_buf_open(&buf_info).is_empty());
+        assert!(rt.dispatch_buf_save(&buf_info).is_empty());
+        let cmds = rt.drain_commands();
+        assert!(matches!(
+            cmds.as_slice(),
+            [LuaHostCommand::Notify(a), LuaHostCommand::Notify(b)]
+                if a == "open:demo.rs:Rust" && b == "save:demo.rs:12"
+        ));
+
+        // Explorer-mode fex.keys can call fex.open_buffer + fex.editor_cmd.
+        let (k_out, k_errs) =
+            rt.dispatch_key(key(KeyCode::F(6), KeyModifiers::NONE), dir.path(), None);
+        assert!(k_errs.is_empty());
+        assert_eq!(k_out, KeyHookOutcome::Handled);
+        let cmds = rt.drain_commands();
+        assert!(matches!(
+            cmds.as_slice(),
+            [LuaHostCommand::OpenBuffer(p), LuaHostCommand::EditorCommand(c)]
+                if p == Path::new("README.md") && c == "10"
+        ));
+    }
+
+    #[test]
+    fn parses_syntax_colors_and_lsp_server_configs() {
+        let dir = TempDir::new().unwrap();
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r##"
+local fex = require("fex")
+fex.preview.syntax_theme = "fex"
+fex.syntax = {
+  keyword = "#cba6f7",
+  comment = "muted",
+  func = "dir",
+}
+fex.lsp = {
+  rust = { cmd = { "rust-analyzer" } },
+  nix = { cmd = "nil", root_markers = { "flake.nix" } },
+}
+"##,
+        )
+        .unwrap();
+
+        let cli = CliOverrides {
+            config_path: Some(init),
+            noplugin: true,
+            ..Default::default()
+        };
+        let (rt, cfg) = LuaRuntime::load(&cli).unwrap();
+        assert!(rt.startup_warnings.is_empty(), "{:?}", rt.startup_warnings);
+        assert_eq!(cfg.preview.syntax_theme, "fex");
+        assert!(cfg.syntax.keyword.is_some());
+        assert!(cfg.syntax.comment.is_some());
+        assert!(cfg.syntax.func.is_some());
+        assert_eq!(cfg.lsp["rust"].cmd, vec!["rust-analyzer"]);
+        assert_eq!(cfg.lsp["rust"].extensions, vec!["rs"]);
+        assert_eq!(cfg.lsp["nix"].cmd, vec!["nil"]);
+        assert_eq!(cfg.lsp["nix"].root_markers, vec!["flake.nix"]);
     }
 }

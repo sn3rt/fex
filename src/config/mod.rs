@@ -1,5 +1,6 @@
 pub mod lua_runtime;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ratatui::style::Color;
@@ -362,6 +363,48 @@ pub struct StyledSegment {
     pub dim: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyntaxColorConfig {
+    pub fg: Option<ThemeColorRef>,
+    pub comment: Option<ThemeColorRef>,
+    pub keyword: Option<ThemeColorRef>,
+    pub string: Option<ThemeColorRef>,
+    pub number: Option<ThemeColorRef>,
+    pub constant: Option<ThemeColorRef>,
+    pub func: Option<ThemeColorRef>,
+    pub type_name: Option<ThemeColorRef>,
+    pub variable: Option<ThemeColorRef>,
+    pub operator: Option<ThemeColorRef>,
+    pub property: Option<ThemeColorRef>,
+    pub macro_name: Option<ThemeColorRef>,
+    pub punctuation: Option<ThemeColorRef>,
+}
+
+impl SyntaxColorConfig {
+    pub fn is_empty(&self) -> bool {
+        self.fg.is_none()
+            && self.comment.is_none()
+            && self.keyword.is_none()
+            && self.string.is_none()
+            && self.number.is_none()
+            && self.constant.is_none()
+            && self.func.is_none()
+            && self.type_name.is_none()
+            && self.variable.is_none()
+            && self.operator.is_none()
+            && self.property.is_none()
+            && self.macro_name.is_none()
+            && self.punctuation.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspServerConfig {
+    pub cmd: Vec<String>,
+    pub extensions: Vec<String>,
+    pub root_markers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSide {
     Left,
@@ -527,6 +570,8 @@ pub struct Config {
     pub status: BarConfig,
     pub ssh: SshConfig,
     pub project: ProjectConfig,
+    pub syntax: SyntaxColorConfig,
+    pub lsp: HashMap<String, LspServerConfig>,
 }
 
 impl Default for Config {
@@ -549,6 +594,8 @@ impl Default for Config {
             status: BarConfig::default_status(),
             ssh: SshConfig::default(),
             project: ProjectConfig::default(),
+            syntax: SyntaxColorConfig::default(),
+            lsp: HashMap::new(),
         }
     }
 }
@@ -589,6 +636,8 @@ impl Config {
         self.status = fresh.status;
         self.ssh = fresh.ssh;
         self.project = fresh.project;
+        self.syntax = fresh.syntax;
+        self.lsp = fresh.lsp;
     }
 }
 
