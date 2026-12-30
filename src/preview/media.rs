@@ -385,9 +385,8 @@ fn cache_key_for_file(path: &Path, salt: &str) -> Result<String> {
     Ok(format!("{:016x}", hasher.finish()))
 }
 
-fn thumbnail_cache_path(path: &Path, salt: &str, ext: &str) -> Result<PathBuf> {
+fn thumbnail_cache_path(dir: &Path, path: &Path, salt: &str, ext: &str) -> Result<PathBuf> {
     let key = cache_key_for_file(path, salt)?;
-    let dir = ensure_thumbnail_cache_dir()?;
     Ok(dir.join(format!("{key}.{ext}")))
 }
 
@@ -424,15 +423,22 @@ async fn run_ffmpeg_extract(video_path: &Path, seek_secs: f64, out_path: &Path) 
 }
 
 pub async fn extract_video_thumbnail(path: &Path, duration_secs: Option<f64>) -> Result<PathBuf> {
-    let cache_path = thumbnail_cache_path(path, "video-v2", "jpg")?;
+    extract_video_thumbnail_in(path, duration_secs, &ensure_thumbnail_cache_dir()?).await
+}
+
+async fn extract_video_thumbnail_in(
+    path: &Path,
+    duration_secs: Option<f64>,
+    cache_dir: &Path,
+) -> Result<PathBuf> {
+    let cache_path = thumbnail_cache_path(cache_dir, path, "video-v2", "jpg")?;
     if let Ok(meta) = fs::metadata(&cache_path)
         && meta.len() > 0
     {
         return Ok(cache_path);
     }
 
-    let stage =
-        crate::ops::private_tempdir_in(cache_path.parent().context("missing cache directory")?)?;
+    let stage = crate::ops::private_tempdir_in(cache_dir)?;
     let tmp_path = stage.path().join("thumb.jpg");
     let seek = match duration_secs {
         Some(d) if d > 2.0 => (d * 0.1).clamp(1.0, 10.0),
@@ -457,15 +463,15 @@ pub async fn extract_video_thumbnail(path: &Path, duration_secs: Option<f64>) ->
 }
 
 pub async fn extract_audio_cover(path: &Path) -> Result<PathBuf> {
-    let cache_path = thumbnail_cache_path(path, "audio-cover", "jpg")?;
+    let cache_dir = ensure_thumbnail_cache_dir()?;
+    let cache_path = thumbnail_cache_path(&cache_dir, path, "audio-cover", "jpg")?;
     if let Ok(meta) = fs::metadata(&cache_path)
         && meta.len() > 0
     {
         return Ok(cache_path);
     }
 
-    let stage =
-        crate::ops::private_tempdir_in(cache_path.parent().context("missing cache directory")?)?;
+    let stage = crate::ops::private_tempdir_in(&cache_dir)?;
     let tmp_path = stage.path().join("thumb.jpg");
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
@@ -519,16 +525,18 @@ pub async fn probe_pdf_pages(path: &Path) -> Option<u32> {
 }
 
 pub async fn render_pdf_page_image(path: &Path) -> Result<PathBuf> {
-    let key = cache_key_for_file(path, "pdf-p1")?;
-    let dir = ensure_thumbnail_cache_dir()?;
-    let cache_path = dir.join(format!("{key}.png"));
+    render_pdf_page_image_in(path, &ensure_thumbnail_cache_dir()?).await
+}
+
+async fn render_pdf_page_image_in(path: &Path, cache_dir: &Path) -> Result<PathBuf> {
+    let cache_path = thumbnail_cache_path(cache_dir, path, "pdf-p1", "png")?;
     if let Ok(meta) = fs::metadata(&cache_path)
         && meta.len() > 0
     {
         return Ok(cache_path);
     }
 
-    let stage = crate::ops::private_tempdir_in(&dir)?;
+    let stage = crate::ops::private_tempdir_in(cache_dir)?;
     let tmp_prefix = stage.path().join("page");
     let expected_png = tmp_prefix.with_extension("png");
 
@@ -642,9 +650,11 @@ mod tests {
         assert_eq!(meta.height, Some(120));
         assert!(meta.duration_secs.unwrap_or(0.0) >= 0.8);
 
-        let thumb = extract_video_thumbnail(&video_path, meta.duration_secs)
+        let cache = crate::ops::private_tempdir_in(dir.path()).unwrap();
+        let thumb = extract_video_thumbnail_in(&video_path, meta.duration_secs, cache.path())
             .await
             .unwrap();
+        assert_eq!(thumb.parent(), Some(cache.path()));
         assert!(thumb.exists());
         assert_eq!(
             fs::metadata(&thumb).unwrap().permissions().mode() & 0o077,
@@ -709,7 +719,11 @@ xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n000000
 trailer<</Size 6/Root 1 0 R>>\nstartxref\n379\n%%EOF\n";
         fs::write(&pdf_path, minimal_pdf).unwrap();
 
-        let png = render_pdf_page_image(&pdf_path).await.unwrap();
+        let cache = crate::ops::private_tempdir_in(dir.path()).unwrap();
+        let png = render_pdf_page_image_in(&pdf_path, cache.path())
+            .await
+            .unwrap();
+        assert_eq!(png.parent(), Some(cache.path()));
         assert!(png.exists());
         let (decoded, meta) = load_image(&png).unwrap();
         assert_eq!(meta.format, "PNG");
