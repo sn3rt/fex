@@ -71,6 +71,7 @@ pub enum Action {
     PromptSubmit,
     CancelModal,
     ScrollPreview(i32),
+    ScrollPreviewHorizontal(i32),
     ToggleHelp,
     Refresh,
     CalcDirSizes,
@@ -83,14 +84,33 @@ pub enum Action {
     PrevBuffer,
     SelectBuffer(usize),
     ClickPane { col: u16, row: u16 },
+    DragPane { col: u16, row: u16 },
+    ReleasePane { col: u16, row: u16 },
     MiddleClickPane { col: u16, row: u16 },
+    CopySelection,
+    PasteClipboard,
     ScrollEditor(i32),
+    ScrollEditorHorizontal(i32),
+}
+
+/// Returns `true` when `key` represents `Ctrl+Shift+<lower>` across both
+/// Kitty/CSI-u keyboard enhancement (`CONTROL | SHIFT` + `'c'`/`'C'`) and
+/// terminals that report shifted uppercase with `CONTROL`.
+pub fn is_ctrl_shift_char(key: KeyEvent, lower: char) -> bool {
+    let upper = lower.to_ascii_uppercase();
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && ((key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char(c) if c == lower || c == upper))
+            || matches!(key.code, KeyCode::Char(c) if c == upper))
 }
 
 /// Lines or entries one notch of the wheel moves per pane type.
 pub const LIST_WHEEL_STEP: isize = 1;
 pub const EDITOR_WHEEL_STEP: i32 = 2;
 pub const PREVIEW_WHEEL_STEP: i32 = 3;
+/// Columns one horizontal scroll notch / swipe tick moves per pane type.
+pub const EDITOR_HSCROLL_STEP: i32 = 4;
+pub const PREVIEW_HSCROLL_STEP: i32 = 6;
 
 /// What a mouse event does: left-click focuses a pane (and positions the editor
 /// cursor when clicking inside the editor); the wheel scrolls whichever pane it
@@ -122,6 +142,14 @@ pub fn map_mouse_event(
                 Action::None
             }
         }
+        MouseEventKind::Drag(crossterm::event::MouseButton::Left) => Action::DragPane {
+            col: ev.column,
+            row: ev.row,
+        },
+        MouseEventKind::Up(crossterm::event::MouseButton::Left) => Action::ReleasePane {
+            col: ev.column,
+            row: ev.row,
+        },
         MouseEventKind::Down(crossterm::event::MouseButton::Middle) => {
             if editor.contains(at) {
                 Action::MiddleClickPane {
@@ -132,9 +160,43 @@ pub fn map_mouse_event(
                 Action::None
             }
         }
+        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+            let right = matches!(ev.kind, MouseEventKind::ScrollRight);
+            if editor.contains(at) {
+                Action::ScrollEditorHorizontal(if right {
+                    EDITOR_HSCROLL_STEP
+                } else {
+                    -EDITOR_HSCROLL_STEP
+                })
+            } else if preview.contains(at) {
+                Action::ScrollPreviewHorizontal(if right {
+                    PREVIEW_HSCROLL_STEP
+                } else {
+                    -PREVIEW_HSCROLL_STEP
+                })
+            } else {
+                Action::None
+            }
+        }
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
             let down = matches!(ev.kind, MouseEventKind::ScrollDown);
-            if editor.contains(at) {
+            if ev.modifiers.contains(KeyModifiers::SHIFT) {
+                if editor.contains(at) {
+                    Action::ScrollEditorHorizontal(if down {
+                        EDITOR_HSCROLL_STEP
+                    } else {
+                        -EDITOR_HSCROLL_STEP
+                    })
+                } else if preview.contains(at) {
+                    Action::ScrollPreviewHorizontal(if down {
+                        PREVIEW_HSCROLL_STEP
+                    } else {
+                        -PREVIEW_HSCROLL_STEP
+                    })
+                } else {
+                    Action::None
+                }
+            } else if editor.contains(at) {
                 Action::ScrollEditor(if down {
                     EDITOR_WHEEL_STEP
                 } else {
@@ -163,6 +225,14 @@ pub fn map_mouse_event(
 pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Action {
     if key.kind == KeyEventKind::Release {
         return Action::None;
+    }
+
+    // Ctrl+Shift+C / Ctrl+Shift+V copy selection / paste clipboard (must precede Ctrl-C quit).
+    if is_ctrl_shift_char(key, 'c') {
+        return Action::CopySelection;
+    }
+    if is_ctrl_shift_char(key, 'v') {
+        return Action::PasteClipboard;
     }
 
     // Global Ctrl-C quit.
@@ -358,6 +428,14 @@ fn map_normal_key(key: KeyEvent) -> Action {
         };
     }
 
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        match key.code {
+            KeyCode::Left => return Action::ScrollPreviewHorizontal(-8),
+            KeyCode::Right => return Action::ScrollPreviewHorizontal(8),
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Esc => Action::ClearFilter,
@@ -390,6 +468,8 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('A') => Action::StartNewDir,
         KeyCode::Char('J') | KeyCode::PageDown => Action::ScrollPreview(8),
         KeyCode::Char('K') | KeyCode::PageUp => Action::ScrollPreview(-8),
+        KeyCode::Char('H') => Action::ScrollPreviewHorizontal(-8),
+        KeyCode::Char('L') => Action::ScrollPreviewHorizontal(8),
         KeyCode::Char('?') => Action::ToggleHelp,
         KeyCode::Char('R') => Action::Refresh,
         _ => Action::None,
@@ -475,6 +555,83 @@ mod tests {
             ),
             Action::ScrollEditor(EDITOR_WHEEL_STEP)
         );
+        // Horizontal touchpad swipe / horizontal wheel over preview and editor.
+        assert_eq!(
+            at(MouseEventKind::ScrollRight, 50, 5),
+            Action::ScrollPreviewHorizontal(PREVIEW_HSCROLL_STEP)
+        );
+        assert_eq!(
+            at(MouseEventKind::ScrollLeft, 50, 5),
+            Action::ScrollPreviewHorizontal(-PREVIEW_HSCROLL_STEP)
+        );
+        assert_eq!(at(MouseEventKind::ScrollRight, 10, 5), Action::None);
+        assert_eq!(
+            map_mouse_event(
+                wheel(MouseEventKind::ScrollRight, 40, 5),
+                &InputMode::Normal,
+                Rect::new(0, 1, 20, 20),
+                empty,
+                empty,
+                editor
+            ),
+            Action::ScrollEditorHorizontal(EDITOR_HSCROLL_STEP)
+        );
+        assert_eq!(
+            map_mouse_event(
+                wheel(MouseEventKind::ScrollLeft, 40, 5),
+                &InputMode::Normal,
+                Rect::new(0, 1, 20, 20),
+                empty,
+                empty,
+                editor
+            ),
+            Action::ScrollEditorHorizontal(-EDITOR_HSCROLL_STEP)
+        );
+        // Shift + vertical wheel scrolls horizontally over preview and editor.
+        let shift_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 5,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        assert_eq!(
+            map_mouse_event(shift_down, &InputMode::Normal, list, empty, preview, empty),
+            Action::ScrollPreviewHorizontal(PREVIEW_HSCROLL_STEP)
+        );
+        let shift_up_ed = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 40,
+            row: 5,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        assert_eq!(
+            map_mouse_event(
+                shift_up_ed,
+                &InputMode::Normal,
+                Rect::new(0, 1, 20, 20),
+                empty,
+                empty,
+                editor
+            ),
+            Action::ScrollEditorHorizontal(-EDITOR_HSCROLL_STEP)
+        );
+        // Left-drag and left-release always forward so drag-selection tracks smoothly past pane edges.
+        assert_eq!(
+            at(
+                MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                85,
+                25
+            ),
+            Action::DragPane { col: 85, row: 25 }
+        );
+        assert_eq!(
+            at(
+                MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                85,
+                25
+            ),
+            Action::ReleasePane { col: 85, row: 25 }
+        );
         // A dialog open on top keeps the wheel from reaching what is beneath.
         assert_eq!(
             map_mouse_event(
@@ -498,6 +655,34 @@ mod tests {
         assert_eq!(map_key_event(right, &InputMode::Normal), Action::EnterDir);
         assert_eq!(map_key_event(l_key, &InputMode::Normal), Action::EnterDir);
         assert_eq!(map_key_event(enter, &InputMode::Normal), Action::Open);
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+                &InputMode::Normal
+            ),
+            Action::ScrollPreviewHorizontal(-8)
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
+                &InputMode::Normal
+            ),
+            Action::ScrollPreviewHorizontal(8)
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+                &InputMode::Normal
+            ),
+            Action::ScrollPreviewHorizontal(-8)
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+                &InputMode::Normal
+            ),
+            Action::ScrollPreviewHorizontal(8)
+        );
     }
 
     #[test]
@@ -587,6 +772,45 @@ mod tests {
                 &drop_mode
             ),
             Action::ConfirmDropYank
+        );
+
+        // Ctrl+Shift+C copies selection (never quits), Ctrl+Shift+V pastes, plain Ctrl+C still quits.
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                &InputMode::Normal
+            ),
+            Action::CopySelection
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(
+                    KeyCode::Char('C'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                &InputMode::Normal
+            ),
+            Action::CopySelection
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(
+                    KeyCode::Char('v'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                &InputMode::Normal
+            ),
+            Action::PasteClipboard
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &InputMode::Normal
+            ),
+            Action::Quit
         );
     }
 }

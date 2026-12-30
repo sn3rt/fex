@@ -28,7 +28,8 @@ use clap::Parser;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyEventKind,
+    KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -42,8 +43,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::app::{
-    App, FuzzyState, InputMode, MainPaneKind, ProjectFocus, PromptKind, RemoteDirResult,
-    SshPickerEntry, SshPickerState, TaskResult, WorkspaceMode,
+    App, FuzzyState, InputMode, MainPaneKind, MouseDragOrigin, PreviewSelection, ProjectFocus,
+    PromptKind, RemoteDirResult, SshPickerEntry, SshPickerState, TaskResult, WorkspaceMode,
 };
 use crate::config::lua_runtime::{
     EditorBufferInfo, EditorKeyHookOutcome, KeyHookOutcome, LuaHostCommand, LuaRuntime,
@@ -72,6 +73,9 @@ use crate::watcher::{ConfigWatcher, DirWatcher};
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
 const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const LSP_CHANGE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+static KEYBOARD_ENHANCEMENT_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -128,6 +132,9 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
+        if KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::Relaxed) {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             io::stdout(),
             SetCursorStyle::DefaultUserShape,
@@ -147,12 +154,26 @@ fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     if mouse {
         execute!(stdout, EnableMouseCapture).context("failed to enable mouse capture")?;
     }
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        KEYBOARD_ENHANCEMENT_SUPPORTED.store(true, Ordering::Relaxed);
+        if execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+        {
+            KEYBOARD_ENHANCEMENT_ACTIVE.store(true, Ordering::Relaxed);
+        }
+    }
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("failed to initialize ratatui terminal")
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
     let _ = disable_raw_mode();
+    if KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::Relaxed) {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         terminal.backend_mut(),
         SetCursorStyle::DefaultUserShape,
@@ -177,6 +198,15 @@ fn reenter_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mouse: bo
     );
     if mouse {
         let _ = execute!(backend, EnableMouseCapture);
+    }
+    if KEYBOARD_ENHANCEMENT_SUPPORTED.load(Ordering::Relaxed)
+        && execute!(
+            backend,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KEYBOARD_ENHANCEMENT_ACTIVE.store(true, Ordering::Relaxed);
     }
     let _ = backend.flush();
 
@@ -1468,6 +1498,7 @@ fn handle_action(
             }
         }
         Action::ClickPane { col, row } => {
+            app.mouse_drag = None;
             let at = ratatui::layout::Position::new(col, row);
             if app.workspace == WorkspaceMode::Project
                 && let Some(&(_, tab_idx)) = app
@@ -1475,19 +1506,28 @@ fn handle_action(
                     .iter()
                     .find(|(rect, _)| rect.contains(at))
             {
+                app.preview_selection = None;
                 app.editor.select_buffer(tab_idx);
                 app.main_pane = MainPaneKind::Editor;
                 app.project_focus = ProjectFocus::Main;
             } else if app.workspace == WorkspaceMode::Project && app.editor_area.contains(at) {
+                app.preview_selection = None;
                 app.project_focus = ProjectFocus::Main;
                 app.main_pane = MainPaneKind::Editor;
                 if app.editor_text_area.contains(at) {
+                    if matches!(app.editor.mode, EditorMode::Visual { .. }) {
+                        app.editor.mode = EditorMode::Normal;
+                    }
                     let rel_row = row.saturating_sub(app.editor_text_area.y) as usize;
                     let rel_col = col.saturating_sub(app.editor_text_area.x) as usize;
                     app.editor
                         .click_text_cell(rel_row, rel_col, app.config.project.tab_width);
+                    if let Some(buf) = app.editor.active_buffer() {
+                        app.mouse_drag = Some(MouseDragOrigin::Editor(buf.cursor));
+                    }
                 }
             } else if app.list_area.contains(at) {
+                app.preview_selection = None;
                 if app.workspace == WorkspaceMode::Project {
                     app.project_focus = ProjectFocus::Sidebar;
                 }
@@ -1506,6 +1546,7 @@ fn handle_action(
             } else if app.workspace == WorkspaceMode::Explorer
                 && app.parent_inner_area.contains(at)
             {
+                app.preview_selection = None;
                 let rel_row = row.saturating_sub(app.parent_inner_area.y) as usize;
                 let idx = app.parent_list_state.offset().saturating_add(rel_row);
                 if let Some(entry) = app.parent_entries.get(idx).cloned() {
@@ -1523,8 +1564,93 @@ fn handle_action(
                         }
                     }
                 }
-            } else if app.workspace == WorkspaceMode::Project && app.preview_area.contains(at) {
-                app.project_focus = ProjectFocus::Main;
+            } else if app.preview_area.contains(at) {
+                if app.workspace == WorkspaceMode::Project {
+                    app.project_focus = ProjectFocus::Main;
+                }
+                app.preview_selection = None;
+                if app.preview_inner_area.contains(at) {
+                    let rel_row = row.saturating_sub(app.preview_inner_area.y) as usize;
+                    let rel_col = col.saturating_sub(app.preview_inner_area.x) as usize;
+                    if let Some(pos) = app.preview_pos_from_rel(rel_row, rel_col) {
+                        app.mouse_drag = Some(MouseDragOrigin::Preview(pos));
+                    }
+                }
+            }
+        }
+        Action::DragPane { col, row } => match app.mouse_drag {
+            Some(MouseDragOrigin::Preview(anchor)) => {
+                let area = app.preview_inner_area;
+                if area.width > 0 && area.height > 0 {
+                    if row < area.y {
+                        app.scroll_preview(-1);
+                    } else if row >= area.y.saturating_add(area.height) {
+                        app.scroll_preview(1);
+                    }
+                    if col < area.x {
+                        app.scroll_preview_horizontal(-2);
+                    } else if col >= area.x.saturating_add(area.width) {
+                        app.scroll_preview_horizontal(2);
+                    }
+                    let clamped_row = row.clamp(area.y, area.y.saturating_add(area.height - 1));
+                    let clamped_col = col.clamp(area.x, area.x.saturating_add(area.width - 1));
+                    let rel_row = clamped_row.saturating_sub(area.y) as usize;
+                    let rel_col = clamped_col.saturating_sub(area.x) as usize;
+                    if let Some(cursor) = app.preview_pos_from_rel(rel_row, rel_col) {
+                        app.preview_selection = Some(PreviewSelection { anchor, cursor });
+                    }
+                }
+            }
+            Some(MouseDragOrigin::Editor(anchor)) => {
+                let area = app.editor_text_area;
+                if area.width > 0 && area.height > 0 {
+                    let tab_width = app.config.project.tab_width;
+                    if row < area.y {
+                        app.editor.scroll_viewport(-1);
+                    } else if row >= area.y.saturating_add(area.height) {
+                        app.editor.scroll_viewport(1);
+                    }
+                    if col < area.x {
+                        app.editor.scroll_viewport_x(-2, tab_width);
+                    } else if col >= area.x.saturating_add(area.width) {
+                        app.editor.scroll_viewport_x(2, tab_width);
+                    }
+                    let clamped_row = row.clamp(area.y, area.y.saturating_add(area.height - 1));
+                    let clamped_col = col.clamp(area.x, area.x.saturating_add(area.width - 1));
+                    let rel_row = clamped_row.saturating_sub(area.y) as usize;
+                    let rel_col = clamped_col.saturating_sub(area.x) as usize;
+                    app.editor
+                        .drag_select_text_cell(anchor, rel_row, rel_col, tab_width);
+                }
+            }
+            None => {}
+        },
+        Action::ReleasePane { .. } => {
+            if let Some(origin) = app.mouse_drag.take()
+                && matches!(origin, MouseDragOrigin::Preview(_))
+                && let Some(text) = app.preview_selection_text()
+            {
+                app.set_info(format!(
+                    "Selected {} chars — y or Ctrl+Shift+C to copy, Esc to clear",
+                    text.chars().count()
+                ));
+            }
+        }
+        Action::CopySelection => {
+            if let Some(text) = app.preview_selection_text() {
+                let via = copy_text_to_clipboard(&text);
+                app.set_info(format!("Copied {} chars ({via})", text.chars().count()));
+            } else {
+                app.set_info("Select text in preview first to copy");
+            }
+        }
+        Action::PasteClipboard => {
+            if let Some(text) = ops::paste_from_system_clipboard()
+                && !text.is_empty()
+            {
+                handle_paste_event(app, &text, channels);
+            } else {
+                app.set_info("Clipboard is empty");
             }
         }
         Action::MiddleClickPane { col, row } => {
@@ -1558,6 +1684,10 @@ fn handle_action(
         }
         Action::ScrollEditor(delta) => {
             app.editor.scroll_viewport(delta);
+        }
+        Action::ScrollEditorHorizontal(delta) => {
+            app.editor
+                .scroll_viewport_x(delta, app.config.project.tab_width);
         }
         Action::Move(delta) => needs_preview = app.move_cursor(delta),
         Action::JumpTop => needs_preview = app.jump_top(),
@@ -1761,7 +1891,15 @@ fn handle_action(
         }
         Action::ToggleMark => needs_preview = app.toggle_mark(),
         Action::ClearMarks => app.clear_marks(),
-        Action::YankCopy => app.yank_copy(),
+        Action::YankCopy => {
+            if let Some(text) = app.preview_selection_text() {
+                let via = copy_text_to_clipboard(&text);
+                app.preview_selection = None;
+                app.set_info(format!("Copied {} chars ({via})", text.chars().count()));
+            } else {
+                app.yank_copy();
+            }
+        }
         Action::YankCut => app.yank_cut(),
         Action::CopyPath => {
             let targets = app.active_targets();
@@ -1771,15 +1909,7 @@ fn handle_action(
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let backend = ops::copy_to_system_clipboard(&joined);
-                // Always emit OSC 52 as well when no native clipboard CLI succeeded.
-                if backend.is_none() {
-                    let seq = ops::osc52_clipboard_sequence(&joined);
-                    let mut stdout = io::stdout();
-                    let _ = stdout.write_all(seq.as_bytes());
-                    let _ = stdout.flush();
-                }
-                let via = backend.unwrap_or("OSC 52");
+                let via = copy_text_to_clipboard(&joined);
                 app.set_info(format!("Copied {} path(s) ({via})", targets.len()));
             }
         }
@@ -2177,7 +2307,9 @@ fn handle_action(
             app.mode = InputMode::Filter(PromptState::new(initial));
         }
         Action::ClearFilter => {
-            if app.clear_filter() {
+            if app.preview_selection.take().is_some() {
+                app.mouse_drag = None;
+            } else if app.clear_filter() {
                 app.set_info("Filter cleared");
                 needs_preview = true;
             }
@@ -2392,6 +2524,9 @@ fn handle_action(
         },
         Action::ScrollPreview(delta) => {
             app.scroll_preview(delta);
+        }
+        Action::ScrollPreviewHorizontal(delta) => {
+            app.scroll_preview_horizontal(delta);
         }
         Action::ToggleHelp => {
             app.mode = match app.mode {
@@ -2631,6 +2766,7 @@ fn handle_editor_action(
             let mut stdout = io::stdout();
             let _ = stdout.write_all(seq.as_bytes());
             let _ = stdout.flush();
+            app.set_info(format!("Copied {} chars (OSC 52)", text.chars().count()));
             None
         }
         EditorAction::ToggleProjectMode => {
@@ -2799,6 +2935,18 @@ fn handle_editor_action(
             }))
         }
     }
+}
+
+fn copy_text_to_clipboard(text: &str) -> &'static str {
+    let backend = ops::copy_to_system_clipboard(text);
+    // Emit OSC 52 when no native clipboard CLI succeeded.
+    if backend.is_none() {
+        let seq = ops::osc52_clipboard_sequence(text);
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(seq.as_bytes());
+        let _ = stdout.flush();
+    }
+    backend.unwrap_or("OSC 52")
 }
 
 fn handle_paste_event(app: &mut App, text: &str, channels: &Channels) {

@@ -215,6 +215,35 @@ pub struct StatusMessage {
     pub is_error: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewPos {
+    pub line: usize,
+    /// 0-indexed display cell column within `line`.
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSelection {
+    pub anchor: PreviewPos,
+    pub cursor: PreviewPos,
+}
+
+impl PreviewSelection {
+    pub fn ordered(self) -> (PreviewPos, PreviewPos) {
+        if (self.anchor.line, self.anchor.col) <= (self.cursor.line, self.cursor.col) {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseDragOrigin {
+    Preview(PreviewPos),
+    Editor(crate::editor::motion::Pos),
+}
+
 pub enum PreviewState {
     Empty,
     Loading,
@@ -256,6 +285,8 @@ pub struct App {
     pub mode: InputMode,
     pub preview: PreviewState,
     pub preview_scroll: u16,
+    pub preview_scroll_x: u16,
+    pub preview_selection: Option<PreviewSelection>,
     pub preview_generation: u64,
     pub preview_render_size: Arc<AtomicU32>,
     pub video_frame: Option<VideoFrameContent>,
@@ -281,10 +312,12 @@ pub struct App {
     pub list_inner_area: Rect,
     pub parent_inner_area: Rect,
     pub preview_area: Rect,
+    pub preview_inner_area: Rect,
     pub editor_area: Rect,
     pub editor_text_area: Rect,
     pub editor_tab_hits: Vec<(Rect, usize)>,
     pub last_list_click: Option<(std::time::Instant, usize)>,
+    pub mouse_drag: Option<MouseDragOrigin>,
 }
 
 impl App {
@@ -323,6 +356,8 @@ impl App {
             mode: InputMode::Normal,
             preview: PreviewState::Empty,
             preview_scroll: 0,
+            preview_scroll_x: 0,
+            preview_selection: None,
             preview_generation: 0,
             preview_render_size: Arc::new(AtomicU32::new(pack_size(60, 24))),
             video_frame: None,
@@ -345,10 +380,12 @@ impl App {
             list_inner_area: Rect::default(),
             parent_inner_area: Rect::default(),
             preview_area: Rect::default(),
+            preview_inner_area: Rect::default(),
             editor_area: Rect::default(),
             editor_text_area: Rect::default(),
             editor_tab_hits: Vec::new(),
             last_list_click: None,
+            mouse_drag: None,
         };
         app.reload_dir(None)?;
         Ok(app)
@@ -930,6 +967,11 @@ impl App {
     pub fn make_preview_request(&mut self) -> Option<PreviewRequest> {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_scroll = 0;
+        self.preview_scroll_x = 0;
+        self.preview_selection = None;
+        if matches!(self.mouse_drag, Some(MouseDragOrigin::Preview(_))) {
+            self.mouse_drag = None;
+        }
         self.video_frame = None;
         self.video_playing = false;
 
@@ -1034,6 +1076,152 @@ impl App {
             };
             let next = (self.preview_scroll as i32 + delta).clamp(0, max_scroll);
             self.preview_scroll = next as u16;
+        }
+    }
+
+    pub fn scroll_preview_horizontal(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let PreviewState::Ready(content) = &self.preview else {
+            return;
+        };
+        let viewport_w = self.preview_inner_area.width as usize;
+        let viewport_h = self.preview_inner_area.height as usize;
+        let start = self.preview_scroll as usize;
+
+        let max_line_width = match content.as_ref() {
+            PreviewContent::Text(tp) => {
+                let lines = &tp.text.lines;
+                let slice = if viewport_h > 0 && start < lines.len() {
+                    let end = (start + viewport_h).min(lines.len());
+                    &lines[start..end]
+                } else {
+                    lines.as_slice()
+                };
+                slice.iter().map(|l| l.width()).max().unwrap_or(0)
+            }
+            PreviewContent::Archive(ar) => {
+                let slice = if viewport_h > 0 && start < ar.entries.len() {
+                    let end = (start + viewport_h).min(ar.entries.len());
+                    &ar.entries[start..end]
+                } else {
+                    ar.entries.as_slice()
+                };
+                slice
+                    .iter()
+                    .map(|item| {
+                        let size_w = item
+                            .size
+                            .map(|s| 4 + crate::fs_entry::format_size(s).len())
+                            .unwrap_or(0);
+                        1 + unicode_width::UnicodeWidthStr::width(item.name.as_str()) + size_w
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }
+            _ => return,
+        };
+
+        let max_scroll = if viewport_w == 0 {
+            max_line_width.saturating_sub(1)
+        } else {
+            max_line_width.saturating_sub(viewport_w)
+        };
+
+        let cur = self.preview_scroll_x as usize;
+        let next = if delta > 0 {
+            cur.saturating_add(delta as usize)
+                .min(max_scroll.max(cur))
+        } else {
+            cur.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        self.preview_scroll_x = next.min(u16::MAX as usize) as u16;
+    }
+
+    /// Plain text of line `idx` in a selectable preview (Text or Archive).
+    fn preview_line_plain(&self, idx: usize) -> Option<String> {
+        let PreviewState::Ready(content) = &self.preview else {
+            return None;
+        };
+        match content.as_ref() {
+            PreviewContent::Text(tp) => tp.text.lines.get(idx).map(|line| {
+                let mut s = String::new();
+                for span in &line.spans {
+                    s.push_str(&span.content);
+                }
+                s
+            }),
+            PreviewContent::Archive(ar) => ar.entries.get(idx).map(|item| {
+                let size_part = item
+                    .size
+                    .map(|s| format!("  ({})", crate::fs_entry::format_size(s)))
+                    .unwrap_or_default();
+                format!(" {}{}", item.name, size_part)
+            }),
+            _ => None,
+        }
+    }
+
+    fn preview_selectable_line_count(&self) -> usize {
+        let PreviewState::Ready(content) = &self.preview else {
+            return 0;
+        };
+        match content.as_ref() {
+            PreviewContent::Text(tp) => tp.text.lines.len(),
+            PreviewContent::Archive(ar) => ar.entries.len(),
+            _ => 0,
+        }
+    }
+
+    /// Converts a viewport-relative cell inside `preview_inner_area` into a clamped
+    /// document `PreviewPos` for text/archive previews.
+    pub fn preview_pos_from_rel(&self, rel_row: usize, rel_col: usize) -> Option<PreviewPos> {
+        let total = self.preview_selectable_line_count();
+        if total == 0 {
+            return None;
+        }
+        let line = (self.preview_scroll as usize + rel_row).min(total - 1);
+        let plain = self.preview_line_plain(line)?;
+        let line_w = unicode_width::UnicodeWidthStr::width(plain.as_str());
+        let target_cell = self.preview_scroll_x as usize + rel_col;
+        let col = if line_w == 0 {
+            0
+        } else {
+            target_cell.min(line_w.saturating_sub(1))
+        };
+        Some(PreviewPos { line, col })
+    }
+
+    /// Extracts the currently selected text inside the preview pane, if any.
+    pub fn preview_selection_text(&self) -> Option<String> {
+        let sel = self.preview_selection?;
+        let total = self.preview_selectable_line_count();
+        if total == 0 {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let start_line = start.line.min(total - 1);
+        let end_line = end.line.min(total - 1);
+
+        let mut parts: Vec<String> = Vec::with_capacity(end_line - start_line + 1);
+        for line_idx in start_line..=end_line {
+            let plain = self.preview_line_plain(line_idx).unwrap_or_default();
+            if start_line == end_line {
+                parts.push(slice_str_by_cells(&plain, start.col, Some(end.col)));
+            } else if line_idx == start_line {
+                parts.push(slice_str_by_cells(&plain, start.col, None));
+            } else if line_idx == end_line {
+                parts.push(slice_str_by_cells(&plain, 0, Some(end.col)));
+            } else {
+                parts.push(plain);
+            }
+        }
+        let joined = parts.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
         }
     }
 
@@ -1159,6 +1347,36 @@ impl App {
             }
         }
     }
+}
+
+/// Extracts characters from `s` whose display cells fall within `[start_cell, end_cell_inclusive]`
+/// (or to the end of the string when `end_cell_inclusive` is `None`).
+fn slice_str_by_cells(s: &str, start_cell: usize, end_cell_inclusive: Option<usize>) -> String {
+    let mut out = String::new();
+    let mut cell = 0usize;
+    let mut prev_included = false;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if w == 0 {
+            if prev_included {
+                out.push(ch);
+            }
+            continue;
+        }
+        let after_start = cell + w > start_cell;
+        let before_end = match end_cell_inclusive {
+            Some(end_c) => cell <= end_c,
+            None => true,
+        };
+        if after_start && before_end {
+            out.push(ch);
+            prev_included = true;
+        } else {
+            prev_included = false;
+        }
+        cell += w;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1315,5 +1533,99 @@ mod tests {
         assert_eq!(app.project_focus, ProjectFocus::Main);
         assert_eq!(app.main_pane, MainPaneKind::Editor);
         assert!(!app.can_go_parent());
+    }
+
+    #[test]
+    fn preview_horizontal_scroll_clamps_to_longest_visible_line_and_resets_on_new_preview() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("wide.txt");
+        fs::write(&file, "short\n").unwrap();
+
+        let mut app = App::new(dir.path().to_path_buf(), Config::default()).unwrap();
+        app.preview_inner_area = Rect::new(0, 0, 20, 5);
+        app.preview = PreviewState::Ready(Box::new(PreviewContent::Text(
+            crate::preview::text::TextPreview {
+                text: ratatui::text::Text::from(vec![
+                    ratatui::text::Line::from("short"),
+                    ratatui::text::Line::from("0123456789012345678901234567890123456789"), // 40 cols
+                ]),
+                syntax_name: "Plain Text".to_string(),
+                line_count: 2,
+                truncated: false,
+            },
+        )));
+
+        app.scroll_preview_horizontal(6);
+        assert_eq!(app.preview_scroll_x, 6);
+
+        // Clamps at 40 - 20 = 20 so the exact end of the line is reachable.
+        app.scroll_preview_horizontal(100);
+        assert_eq!(app.preview_scroll_x, 20);
+
+        // Vertical scroll does not reset horizontal offset (important for diagonal trackpad swipes).
+        app.scroll_preview(1);
+        assert_eq!(app.preview_scroll_x, 20);
+
+        // Swiping left scrolls back down to 0.
+        app.scroll_preview_horizontal(-8);
+        assert_eq!(app.preview_scroll_x, 12);
+        app.scroll_preview_horizontal(-50);
+        assert_eq!(app.preview_scroll_x, 0);
+
+        // Selecting a new preview resets horizontal scroll to 0.
+        app.scroll_preview_horizontal(10);
+        assert_eq!(app.preview_scroll_x, 10);
+        let _ = app.make_preview_request();
+        assert_eq!(app.preview_scroll_x, 0);
+    }
+
+    #[test]
+    fn preview_selection_extracts_single_and_multiline_ranges_with_scroll() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("doc.txt"), "hello\n").unwrap();
+
+        let mut app = App::new(dir.path().to_path_buf(), Config::default()).unwrap();
+        app.preview_inner_area = Rect::new(0, 0, 20, 5);
+        app.preview = PreviewState::Ready(Box::new(PreviewContent::Text(
+            crate::preview::text::TextPreview {
+                text: ratatui::text::Text::from(vec![
+                    ratatui::text::Line::from("alpha beta gamma"),
+                    ratatui::text::Line::from(""),
+                    ratatui::text::Line::from("delta epsilon zeta"),
+                ]),
+                syntax_name: "Plain Text".to_string(),
+                line_count: 3,
+                truncated: false,
+            },
+        )));
+
+        // Single-line selection (even reversed anchor > cursor).
+        app.preview_selection = Some(PreviewSelection {
+            anchor: PreviewPos { line: 0, col: 9 },
+            cursor: PreviewPos { line: 0, col: 6 },
+        });
+        assert_eq!(app.preview_selection_text().as_deref(), Some("beta"));
+
+        // Multi-line selection spanning an empty middle line.
+        app.preview_selection = Some(PreviewSelection {
+            anchor: PreviewPos { line: 0, col: 11 },
+            cursor: PreviewPos { line: 2, col: 4 },
+        });
+        assert_eq!(
+            app.preview_selection_text().as_deref(),
+            Some("gamma\n\ndelta")
+        );
+
+        // Position mapping accounts for horizontal and vertical scroll.
+        app.preview_scroll = 2;
+        app.preview_scroll_x = 6;
+        assert_eq!(
+            app.preview_pos_from_rel(0, 3),
+            Some(PreviewPos { line: 2, col: 9 })
+        );
+
+        // Requesting a new preview clears the selection.
+        let _ = app.make_preview_request();
+        assert!(app.preview_selection.is_none());
     }
 }

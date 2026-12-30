@@ -86,6 +86,7 @@ impl Operator {
 pub enum PendingState {
     Operator(Operator),
     PrefixG(Option<Operator>),
+    PrefixZ,
     Bracket { forward: bool },
     TextObject {
         op: Option<Operator>,
@@ -133,6 +134,7 @@ pub struct Buffer {
     pub desired_col: usize,
     pub scroll_y: usize,
     pub scroll_x: usize,
+    pub manual_scroll_x: bool,
     pub dirty: bool,
     pub undo_stack: Vec<EditSnapshot>,
     pub redo_stack: Vec<EditSnapshot>,
@@ -186,6 +188,7 @@ impl Buffer {
             desired_col: 0,
             scroll_y: 0,
             scroll_x: 0,
+            manual_scroll_x: false,
             dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -215,6 +218,24 @@ impl Buffer {
 
     pub fn syntax_name(&self) -> &str {
         self.highlighter.syntax_name()
+    }
+
+    pub fn sync_cursor_visible(
+        &mut self,
+        viewport_rows: usize,
+        viewport_cols: usize,
+        tab_width: usize,
+    ) {
+        self.manual_scroll_x = false;
+        ensure_cursor_visible(
+            &self.rope,
+            self.cursor,
+            &mut self.scroll_y,
+            &mut self.scroll_x,
+            viewport_rows,
+            viewport_cols,
+            tab_width,
+        );
     }
 
     fn begin_insert_undo_if_needed(&mut self) {
@@ -304,6 +325,7 @@ impl EditorState {
                     }
                     out.push('g');
                 }
+                PendingState::PrefixZ => out.push('z'),
                 PendingState::Bracket { forward } => {
                     out.push(if forward { ']' } else { '[' });
                 }
@@ -475,6 +497,47 @@ impl EditorState {
         buf.cursor.col = buf.desired_col.min(col_limit);
     }
 
+    pub fn scroll_viewport_x(&mut self, delta: i32, tab_width: usize) {
+        if delta == 0 {
+            return;
+        }
+        let viewport_rows = self.viewport_rows.max(1);
+        let viewport_cols = self.viewport_cols;
+        let Some(buf) = self.active_buffer_mut() else {
+            return;
+        };
+
+        let start_line = buf.scroll_y;
+        let end_line = (start_line + viewport_rows).min(buf.rope.len_lines());
+        let mut max_line_cells = 0usize;
+        for line_idx in start_line..end_line {
+            let len = line_char_len(&buf.rope, line_idx);
+            let cells = motion::display_col(&buf.rope, line_idx, len, tab_width);
+            if cells > max_line_cells {
+                max_line_cells = cells;
+            }
+        }
+
+        let max_scroll = if viewport_cols == 0 {
+            max_line_cells.saturating_sub(1)
+        } else {
+            max_line_cells.saturating_sub(viewport_cols)
+        };
+
+        let next_scroll = if delta > 0 {
+            buf.scroll_x
+                .saturating_add(delta as usize)
+                .min(max_scroll.max(buf.scroll_x))
+        } else {
+            buf.scroll_x.saturating_sub(delta.unsigned_abs() as usize)
+        };
+
+        if next_scroll != buf.scroll_x {
+            buf.scroll_x = next_scroll;
+            buf.manual_scroll_x = true;
+        }
+    }
+
     pub fn click_text_cell(&mut self, rel_row: usize, rel_col: usize, tab_width: usize) {
         let insert_mode = matches!(self.mode, EditorMode::Insert);
         let Some(buf) = self.active_buffer_mut() else {
@@ -493,6 +556,42 @@ impl EditorState {
             col: target_col,
         };
         buf.desired_col = target_col;
+        buf.manual_scroll_x = false;
+    }
+
+    pub fn drag_select_text_cell(
+        &mut self,
+        anchor: Pos,
+        rel_row: usize,
+        rel_col: usize,
+        tab_width: usize,
+    ) {
+        let Some(buf) = self.active_buffer_mut() else {
+            return;
+        };
+        let target_line = (buf.scroll_y + rel_row).min(buf.rope.len_lines().saturating_sub(1));
+        let target_col = char_col_from_display_col(
+            &buf.rope,
+            target_line,
+            buf.scroll_x + rel_col,
+            tab_width,
+            false,
+        );
+        let clamped_anchor = clamp_pos(&buf.rope, anchor, false);
+        let target = Pos {
+            line: target_line,
+            col: target_col,
+        };
+        buf.cursor = target;
+        buf.desired_col = target_col;
+        if target != clamped_anchor || matches!(self.mode, EditorMode::Visual { .. }) {
+            self.pending = None;
+            self.count_prefix = None;
+            self.mode = EditorMode::Visual {
+                linewise: false,
+                anchor: clamped_anchor,
+            };
+        }
     }
 
     pub fn goto_position(&mut self, line: usize, col: usize, tab_width: usize) {
@@ -501,15 +600,7 @@ impl EditorState {
         if let Some(buf) = self.active_buffer_mut() {
             buf.cursor = clamp_pos(&buf.rope, Pos { line, col }, false);
             buf.desired_col = buf.cursor.col;
-            ensure_cursor_visible(
-                &buf.rope,
-                buf.cursor,
-                &mut buf.scroll_y,
-                &mut buf.scroll_x,
-                rows,
-                cols,
-                tab_width,
-            );
+            buf.sync_cursor_visible(rows, cols, tab_width);
         }
     }
 
@@ -537,15 +628,7 @@ impl EditorState {
                     buf.desired_col = new_col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(start_line);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.recompute_search_matches();
             }
@@ -564,7 +647,72 @@ impl EditorState {
                 self.search_query = q;
                 self.recompute_search_matches();
             }
-            EditorMode::Normal | EditorMode::Visual { .. } => {}
+            EditorMode::Normal => {
+                let rows = self.viewport_rows;
+                let cols = self.viewport_cols;
+                if let Some(buf) = self.active_buffer_mut() {
+                    edit::push_undo(
+                        &mut buf.undo_stack,
+                        &mut buf.redo_stack,
+                        &buf.rope,
+                        buf.cursor,
+                        buf.dirty,
+                    );
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let start_line = buf.cursor.line;
+                    let idx = pos_to_char_idx(&buf.rope, buf.cursor);
+                    buf.rope.insert(idx, &normalized);
+                    let end_idx = idx + normalized.chars().count().saturating_sub(1);
+                    buf.cursor = char_idx_to_pos(&buf.rope, end_idx);
+                    buf.desired_col = buf.cursor.col;
+                    buf.dirty = true;
+                    buf.highlighter.invalidate_from(start_line);
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
+                }
+                self.recompute_search_matches();
+            }
+            EditorMode::Visual { linewise, anchor } => {
+                let rows = self.viewport_rows;
+                let cols = self.viewport_cols;
+                let range = self.active_buffer().map(|buf| {
+                    if linewise {
+                        line_range(&buf.rope, anchor.line, buf.cursor.line)
+                    } else {
+                        let a = pos_to_char_idx(&buf.rope, anchor);
+                        let b = pos_to_char_idx(&buf.rope, buf.cursor);
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        CharRange {
+                            start: lo,
+                            end: (hi + 1).min(buf.rope.len_chars()),
+                            linewise: false,
+                        }
+                    }
+                });
+                self.mode = EditorMode::Normal;
+                if let Some(range) = range
+                    && let Some(buf) = self.active_buffer_mut()
+                {
+                    edit::push_undo(
+                        &mut buf.undo_stack,
+                        &mut buf.redo_stack,
+                        &buf.rope,
+                        buf.cursor,
+                        buf.dirty,
+                    );
+                    let (_deleted, inv1) =
+                        edit::delete_range(&mut buf.rope, &mut buf.cursor, range, true);
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let idx = pos_to_char_idx(&buf.rope, buf.cursor);
+                    buf.rope.insert(idx, &normalized);
+                    let end_idx = idx + normalized.chars().count().saturating_sub(1);
+                    buf.cursor = char_idx_to_pos(&buf.rope, end_idx);
+                    buf.desired_col = buf.cursor.col;
+                    buf.dirty = true;
+                    buf.highlighter.invalidate_from(inv1);
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
+                }
+                self.recompute_search_matches();
+            }
         }
     }
 
@@ -611,15 +759,7 @@ impl EditorState {
                 {
                     buf.desired_col = buf.cursor.col;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     undone = true;
                 }
                 if undone {
@@ -644,15 +784,7 @@ impl EditorState {
                 {
                     buf.desired_col = buf.cursor.col;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     redone = true;
                 }
                 if redone {
@@ -668,12 +800,45 @@ impl EditorState {
             "hover" => EditorAction::Hover,
             "next_diagnostic" => EditorAction::NextDiagnostic,
             "prev_diagnostic" => EditorAction::PrevDiagnostic,
+            "scroll_left" => {
+                self.scroll_viewport_x(-4, cfg.tab_width);
+                EditorAction::None
+            }
+            "scroll_right" => {
+                self.scroll_viewport_x(4, cfg.tab_width);
+                EditorAction::None
+            }
             other => EditorAction::Error(format!("unknown editor action: '{other}'")),
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, cfg: &ProjectConfig) -> EditorAction {
         if key.kind == KeyEventKind::Release {
+            return EditorAction::None;
+        }
+
+        // Ctrl+Shift+C copies current Visual selection (or current line) to OS clipboard.
+        if crate::input::is_ctrl_shift_char(key, 'c')
+            && !matches!(self.mode, EditorMode::Command(_) | EditorMode::Search { .. })
+        {
+            self.pending = None;
+            self.count_prefix = None;
+            return self.copy_selection_or_line();
+        }
+
+        // Ctrl+Shift+V pastes from OS clipboard (works in Insert, Normal, Visual, Command, Search).
+        if crate::input::is_ctrl_shift_char(key, 'v') {
+            self.pending = None;
+            self.count_prefix = None;
+            let pasted = if self.os_clipboard_sync {
+                ops::paste_from_system_clipboard().unwrap_or_else(|| self.register.clone())
+            } else {
+                self.register.clone()
+            };
+            if pasted.is_empty() {
+                return EditorAction::Status("Clipboard is empty".to_string());
+            }
+            self.handle_paste(&pasted, cfg);
             return EditorAction::None;
         }
 
@@ -728,6 +893,40 @@ impl EditorState {
         }
     }
 
+    fn copy_selection_or_line(&mut self) -> EditorAction {
+        let Some(buf) = self.active_buffer() else {
+            return EditorAction::None;
+        };
+        let (range, label) = match self.mode {
+            EditorMode::Visual { linewise, anchor } => {
+                let r = if linewise {
+                    line_range(&buf.rope, anchor.line, buf.cursor.line)
+                } else {
+                    let a = pos_to_char_idx(&buf.rope, anchor);
+                    let b = pos_to_char_idx(&buf.rope, buf.cursor);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    CharRange {
+                        start: lo,
+                        end: (hi + 1).min(buf.rope.len_chars()),
+                        linewise: false,
+                    }
+                };
+                (r, "selection")
+            }
+            _ => (line_range(&buf.rope, buf.cursor.line, buf.cursor.line), "line"),
+        };
+        let text = edit::extract_range(&buf.rope, range);
+        if text.is_empty() {
+            return EditorAction::Status("Nothing to copy".to_string());
+        }
+        let char_count = text.chars().count();
+        let osc = self.sync_yank(text, range.linewise);
+        if !matches!(osc, EditorAction::None) {
+            return osc;
+        }
+        EditorAction::Status(format!("Copied {label} ({char_count} chars)"))
+    }
+
     fn sync_yank(&mut self, text: String, linewise: bool) -> EditorAction {
         self.register = text.clone();
         self.register_linewise = linewise;
@@ -775,15 +974,7 @@ impl EditorState {
                     let text = edit::extract_range(&buf.rope, range);
                     buf.cursor = char_idx_to_pos(&buf.rope, range.start);
                     buf.desired_col = buf.cursor.col;
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     text
                 });
                 if let Some(text) = yanked {
@@ -808,15 +999,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     text
                 });
                 self.recompute_search_matches();
@@ -839,15 +1022,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     text
                 });
                 self.mode = EditorMode::Insert;
@@ -887,15 +1062,7 @@ impl EditorState {
                     motion::move_first_non_blank(&buf.rope, &mut buf.cursor, &mut buf.desired_col);
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.recompute_search_matches();
                 EditorAction::None
@@ -1078,15 +1245,7 @@ impl EditorState {
             col: m.start_col,
         };
         buf.desired_col = m.start_col;
-        ensure_cursor_visible(
-            &buf.rope,
-            buf.cursor,
-            &mut buf.scroll_y,
-            &mut buf.scroll_x,
-            rows,
-            cols,
-            tab_width,
-        );
+        buf.sync_cursor_visible(rows, cols, tab_width);
         let wrap_note = if wrapped { " (wrapped)" } else { "" };
         EditorAction::Status(format!(
             "/{} [{}/{}]{wrap_note}",
@@ -1152,15 +1311,7 @@ impl EditorState {
                     {
                         buf.desired_col = buf.cursor.col;
                         buf.highlighter.invalidate_from(inv);
-                        ensure_cursor_visible(
-                            &buf.rope,
-                            buf.cursor,
-                            &mut buf.scroll_y,
-                            &mut buf.scroll_x,
-                            rows,
-                            cols,
-                            cfg.tab_width,
-                        );
+                        buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                         redone = true;
                     }
                     if redone {
@@ -1358,15 +1509,7 @@ impl EditorState {
                         buf.desired_col = buf.cursor.col;
                         buf.dirty = true;
                         buf.highlighter.invalidate_from(inv);
-                        ensure_cursor_visible(
-                            &buf.rope,
-                            buf.cursor,
-                            &mut buf.scroll_y,
-                            &mut buf.scroll_x,
-                            rows,
-                            cols,
-                            cfg.tab_width,
-                        );
+                        buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                         changed = true;
                     } else {
                         buf.undo_stack.pop();
@@ -1377,9 +1520,13 @@ impl EditorState {
                 }
                 EditorAction::None
             }
-            // Prefixes (`g`, `f`/`F`/`t`/`T`).
+            // Prefixes (`g`, `z`, `f`/`F`/`t`/`T`).
             KeyCode::Char('g') => {
                 self.pending = Some(PendingState::PrefixG(None));
+                EditorAction::None
+            }
+            KeyCode::Char('z') => {
+                self.pending = Some(PendingState::PrefixZ);
                 EditorAction::None
             }
             KeyCode::Char('K') => {
@@ -1478,6 +1625,19 @@ impl EditorState {
                     },
                     cfg.tab_width,
                 );
+                EditorAction::None
+            }
+            // Horizontal viewport scrolling with Shift+Left / Shift+Right.
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                let count = self.count_prefix.take().unwrap_or(1);
+                let step = 4usize.saturating_mul(count).min(i32::MAX as usize) as i32;
+                self.scroll_viewport_x(-step, cfg.tab_width);
+                EditorAction::None
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                let count = self.count_prefix.take().unwrap_or(1);
+                let step = 4usize.saturating_mul(count).min(i32::MAX as usize) as i32;
+                self.scroll_viewport_x(step, cfg.tab_width);
                 EditorAction::None
             }
             // Basic motions.
@@ -1675,8 +1835,11 @@ impl EditorState {
             // Insert entries.
             KeyCode::Char('i') => {
                 self.count_prefix = None;
+                let rows = self.viewport_rows;
+                let cols = self.viewport_cols;
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.insert_undo_pushed = false;
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     self.mode = EditorMode::Insert;
                 }
                 EditorAction::None
@@ -1688,15 +1851,7 @@ impl EditorState {
                 if let Some(buf) = self.active_buffer_mut() {
                     motion::move_first_non_blank(&buf.rope, &mut buf.cursor, &mut buf.desired_col);
                     buf.insert_undo_pushed = false;
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     self.mode = EditorMode::Insert;
                 }
                 EditorAction::None
@@ -1712,15 +1867,7 @@ impl EditorState {
                         buf.desired_col = buf.cursor.col;
                     }
                     buf.insert_undo_pushed = false;
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     self.mode = EditorMode::Insert;
                 }
                 EditorAction::None
@@ -1732,15 +1879,7 @@ impl EditorState {
                 if let Some(buf) = self.active_buffer_mut() {
                     motion::move_line_end(&buf.rope, &mut buf.cursor, &mut buf.desired_col, true);
                     buf.insert_undo_pushed = false;
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     self.mode = EditorMode::Insert;
                 }
                 EditorAction::None
@@ -1762,15 +1901,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     self.mode = EditorMode::Insert;
                 }
                 self.recompute_search_matches();
@@ -1793,15 +1924,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     self.mode = EditorMode::Insert;
                 }
                 self.recompute_search_matches();
@@ -1838,15 +1961,7 @@ impl EditorState {
                         buf.dirty = true;
                         buf.desired_col = buf.cursor.col;
                         buf.highlighter.invalidate_from(inv);
-                        ensure_cursor_visible(
-                            &buf.rope,
-                            buf.cursor,
-                            &mut buf.scroll_y,
-                            &mut buf.scroll_x,
-                            rows,
-                            cols,
-                            cfg.tab_width,
-                        );
+                        buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                         pasted = true;
                     }
                 }
@@ -1871,15 +1986,7 @@ impl EditorState {
                 {
                     buf.desired_col = buf.cursor.col;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                     undone = true;
                 }
                 if undone {
@@ -1947,6 +2054,35 @@ impl EditorState {
                     }
                     _ => EditorAction::None,
                 }
+            }
+            PendingState::PrefixZ => {
+                let count = self.count_prefix.take().unwrap_or(1);
+                match key.code {
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        let step = count.min(i32::MAX as usize) as i32;
+                        self.scroll_viewport_x(-step, cfg.tab_width);
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        let step = count.min(i32::MAX as usize) as i32;
+                        self.scroll_viewport_x(step, cfg.tab_width);
+                    }
+                    KeyCode::Char('H') => {
+                        let half = (self.viewport_cols / 2)
+                            .max(1)
+                            .saturating_mul(count)
+                            .min(i32::MAX as usize) as i32;
+                        self.scroll_viewport_x(-half, cfg.tab_width);
+                    }
+                    KeyCode::Char('L') => {
+                        let half = (self.viewport_cols / 2)
+                            .max(1)
+                            .saturating_mul(count)
+                            .min(i32::MAX as usize) as i32;
+                        self.scroll_viewport_x(half, cfg.tab_width);
+                    }
+                    _ => {}
+                }
+                EditorAction::None
             }
             PendingState::Bracket { forward } => {
                 self.count_prefix = None;
@@ -2231,6 +2367,7 @@ impl EditorState {
                         let new_cursor = char_idx_to_pos(&buf.rope, range.end.saturating_sub(1));
                         buf.cursor = new_cursor;
                         buf.desired_col = new_cursor.col;
+                        buf.manual_scroll_x = false;
                         self.mode = EditorMode::Visual {
                             linewise: false,
                             anchor: new_anchor,
@@ -2286,6 +2423,7 @@ impl EditorState {
                     let old_cursor = buf.cursor;
                     buf.cursor = clamp_pos(&buf.rope, anchor, false);
                     buf.desired_col = buf.cursor.col;
+                    buf.manual_scroll_x = false;
                     self.mode = EditorMode::Visual {
                         linewise,
                         anchor: old_cursor,
@@ -2360,15 +2498,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv1);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.recompute_search_matches();
                 EditorAction::None
@@ -2656,15 +2786,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.recompute_search_matches();
                 EditorAction::None
@@ -2681,15 +2803,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.recompute_search_matches();
                 EditorAction::None
@@ -2702,15 +2816,7 @@ impl EditorState {
                         buf.desired_col = buf.cursor.col;
                         buf.dirty = true;
                         buf.highlighter.invalidate_from(inv);
-                        ensure_cursor_visible(
-                            &buf.rope,
-                            buf.cursor,
-                            &mut buf.scroll_y,
-                            &mut buf.scroll_x,
-                            rows,
-                            cols,
-                            cfg.tab_width,
-                        );
+                        buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                         changed = true;
                     }
                 }
@@ -2728,15 +2834,7 @@ impl EditorState {
                         buf.desired_col = buf.cursor.col;
                         buf.dirty = true;
                         buf.highlighter.invalidate_from(inv);
-                        ensure_cursor_visible(
-                            &buf.rope,
-                            buf.cursor,
-                            &mut buf.scroll_y,
-                            &mut buf.scroll_x,
-                            rows,
-                            cols,
-                            cfg.tab_width,
-                        );
+                        buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                         changed = true;
                     }
                 }
@@ -2825,15 +2923,7 @@ impl EditorState {
                     buf.desired_col = buf.cursor.col;
                     buf.dirty = true;
                     buf.highlighter.invalidate_from(inv);
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.recompute_search_matches();
                 EditorAction::None
@@ -2870,6 +2960,7 @@ impl EditorState {
                     if let Some(buf) = self.active_buffer_mut() {
                         buf.cursor = origin;
                         buf.desired_col = origin.col;
+                        buf.manual_scroll_x = false;
                     }
                     self.search_matches.clear();
                     return EditorAction::None;
@@ -2891,15 +2982,7 @@ impl EditorState {
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.cursor = origin;
                     buf.desired_col = origin.col;
-                    ensure_cursor_visible(
-                        &buf.rope,
-                        buf.cursor,
-                        &mut buf.scroll_y,
-                        &mut buf.scroll_x,
-                        rows,
-                        cols,
-                        cfg.tab_width,
-                    );
+                    buf.sync_cursor_visible(rows, cols, cfg.tab_width);
                 }
                 self.search_matches.clear();
                 EditorAction::None
@@ -3010,15 +3093,7 @@ impl EditorState {
             };
             buf.desired_col = m.start_col;
         }
-        ensure_cursor_visible(
-            &buf.rope,
-            buf.cursor,
-            &mut buf.scroll_y,
-            &mut buf.scroll_x,
-            rows,
-            cols,
-            tab_width,
-        );
+        buf.sync_cursor_visible(rows, cols, tab_width);
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) -> EditorAction {
@@ -3096,15 +3171,7 @@ impl EditorState {
             let cols = self.viewport_cols;
             if let Some(buf) = self.active_buffer_mut() {
                 motion::goto_line(&buf.rope, &mut buf.cursor, &mut buf.desired_col, line_num);
-                ensure_cursor_visible(
-                    &buf.rope,
-                    buf.cursor,
-                    &mut buf.scroll_y,
-                    &mut buf.scroll_x,
-                    rows,
-                    cols,
-                    4,
-                );
+                buf.sync_cursor_visible(rows, cols, 4);
             }
             return EditorAction::None;
         }
@@ -3157,15 +3224,7 @@ impl EditorState {
             }
             buf.cursor = clamp_pos(&buf.rope, buf.cursor, false);
             buf.desired_col = buf.cursor.col;
-            ensure_cursor_visible(
-                &buf.rope,
-                buf.cursor,
-                &mut buf.scroll_y,
-                &mut buf.scroll_x,
-                rows,
-                cols,
-                tab_width,
-            );
+            buf.sync_cursor_visible(rows, cols, tab_width);
         }
     }
 
@@ -3174,15 +3233,7 @@ impl EditorState {
         let cols = self.viewport_cols;
         if let Some(buf) = self.active_buffer_mut() {
             f(buf);
-            ensure_cursor_visible(
-                &buf.rope,
-                buf.cursor,
-                &mut buf.scroll_y,
-                &mut buf.scroll_x,
-                rows,
-                cols,
-                tab_width,
-            );
+            buf.sync_cursor_visible(rows, cols, tab_width);
         }
     }
 }
@@ -3302,6 +3353,136 @@ mod tests {
         }
         let buf = ed.active_buffer().unwrap();
         assert_eq!(buf.cursor.line, buf.rope.len_lines() - 1);
+    }
+
+    #[test]
+    fn horizontal_scroll_reaches_line_end_and_survives_vertical_scroll() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("wide.rs");
+        let long_line = "x".repeat(80);
+        fs::write(&file, format!("short\n{long_line}\nanother\n")).unwrap();
+
+        let cfg = ProjectConfig::default();
+        let mut ed = new_test_editor();
+        ed.viewport_rows = 5;
+        ed.viewport_cols = 20;
+        ed.open_file(file, None).unwrap();
+
+        // Cursor is on line 0 ("short"), yet swiping right scrolls to reveal line 1's end.
+        ed.scroll_viewport_x(4, cfg.tab_width);
+        let buf = ed.active_buffer().unwrap();
+        assert_eq!(buf.scroll_x, 4);
+        assert!(buf.manual_scroll_x);
+
+        // Clamps at 80 - 20 = 60.
+        ed.scroll_viewport_x(200, cfg.tab_width);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 60);
+
+        // Vertical scroll preserves manual horizontal scroll (diagonal touchpad swipe).
+        ed.scroll_viewport(1);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 60);
+        assert!(ed.active_buffer().unwrap().manual_scroll_x);
+
+        // Clicking a cell on the scrolled long line maps through scroll_x and clears manual_scroll_x.
+        ed.click_text_cell(1, 5, cfg.tab_width);
+        let buf = ed.active_buffer().unwrap();
+        assert_eq!(buf.cursor, Pos { line: 1, col: 65 });
+        assert!(!buf.manual_scroll_x);
+
+        // Swiping left all the way to 0 while cursor is at col 65 keeps manual_scroll_x active.
+        ed.scroll_viewport_x(-100, cfg.tab_width);
+        let buf = ed.active_buffer().unwrap();
+        assert_eq!(buf.scroll_x, 0);
+        assert!(buf.manual_scroll_x);
+
+        // Moving the cursor via keyboard snaps the viewport back to the cursor.
+        ed.handle_key(key(KeyCode::Char('l')), &cfg);
+        let buf = ed.active_buffer().unwrap();
+        assert!(!buf.manual_scroll_x);
+        assert!(buf.scroll_x > 0);
+
+        // Vim horizontal viewport keys (`zh`, `zl`, `zH`, `zL`) and Shift+Left/Right.
+        ed.handle_key(key(KeyCode::Char('0')), &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 0);
+        send_keys(&mut ed, "5zl", &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 5);
+        send_keys(&mut ed, "2zh", &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 3);
+        send_keys(&mut ed, "zL", &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 13);
+        send_keys(&mut ed, "zH", &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 3);
+        ed.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 7);
+        ed.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT), &cfg);
+        assert_eq!(ed.active_buffer().unwrap().scroll_x, 3);
+    }
+
+    #[test]
+    fn mouse_drag_selects_visual_range_for_yank_and_ctrl_shift_copy_paste() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("sel.txt");
+        fs::write(&file, "hello world\nsecond line\n").unwrap();
+
+        let cfg = ProjectConfig::default();
+        let mut ed = new_test_editor();
+        ed.viewport_rows = 10;
+        ed.viewport_cols = 40;
+        ed.open_file(file, None).unwrap();
+
+        // Click at (0, 6) -> 'w', drag to (0, 10) -> 'd' ("world").
+        ed.click_text_cell(0, 6, cfg.tab_width);
+        let anchor = ed.active_buffer().unwrap().cursor;
+        ed.drag_select_text_cell(anchor, 0, 10, cfg.tab_width);
+        assert_eq!(
+            ed.mode,
+            EditorMode::Visual {
+                linewise: false,
+                anchor: Pos { line: 0, col: 6 }
+            }
+        );
+
+        // Ctrl+Shift+C copies selection into register and keeps Visual selection active.
+        let act = ed.handle_key(
+            KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            &cfg,
+        );
+        assert!(matches!(act, EditorAction::Status(_)));
+        assert_eq!(ed.register, "world");
+        assert!(matches!(ed.mode, EditorMode::Visual { .. }));
+
+        // Pressing `y` also yanks the drag selection and returns to Normal mode.
+        ed.handle_key(key(KeyCode::Char('y')), &cfg);
+        assert_eq!(ed.mode, EditorMode::Normal);
+        assert_eq!(ed.register, "world");
+
+        // Drag-select "hello" and replace via Ctrl+Shift+V (or bracketed paste).
+        ed.click_text_cell(0, 0, cfg.tab_width);
+        let a2 = ed.active_buffer().unwrap().cursor;
+        ed.drag_select_text_cell(a2, 0, 4, cfg.tab_width);
+        ed.handle_key(
+            KeyEvent::new(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            &cfg,
+        );
+        assert_eq!(ed.mode, EditorMode::Normal);
+        assert_eq!(
+            ed.active_buffer().unwrap().rope.line(0).to_string(),
+            "world world\n"
+        );
+
+        // Bracketed paste (`handle_paste`) also works directly in Normal mode.
+        ed.click_text_cell(1, 0, cfg.tab_width);
+        ed.handle_paste("PREFIX ", &cfg);
+        assert_eq!(
+            ed.active_buffer().unwrap().rope.line(1).to_string(),
+            "PREFIX second line\n"
+        );
     }
 
     #[test]

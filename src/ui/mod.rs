@@ -10,8 +10,8 @@ use ratatui_image::{Image, Resize, StatefulImage};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, FuzzyState, InputMode, MainPaneKind, PreviewState, ProjectFocus, SshPickerEntry,
-    SshPickerState, WorkspaceMode,
+    App, FuzzyState, InputMode, MainPaneKind, PreviewSelection, PreviewState, ProjectFocus,
+    SshPickerEntry, SshPickerState, WorkspaceMode,
 };
 use crate::config::lua_runtime::{BarContext, BarEvaluator};
 use crate::config::{
@@ -281,6 +281,7 @@ fn render_panes(frame: &mut Frame, area: Rect, app: &mut App) {
     app.list_inner_area = Rect::default();
     app.parent_inner_area = Rect::default();
     app.preview_area = Rect::default();
+    app.preview_inner_area = Rect::default();
     app.editor_area = Rect::default();
     app.editor_text_area = Rect::default();
     app.editor_tab_hits.clear();
@@ -637,7 +638,7 @@ fn render_editor_pane(
         &mut buf.scroll_y,
         &mut buf.scroll_x,
         viewport_rows,
-        text_cols,
+        if buf.manual_scroll_x { 0 } else { text_cols },
         tab_width,
     );
 
@@ -1860,15 +1861,27 @@ fn render_preview(
         PreviewState::Ready(content) => match content.as_ref() {
             PreviewContent::Text(tp) => {
                 let trunc = if tp.truncated { "+" } else { "" };
+                let col_note = if app.preview_scroll_x > 0 {
+                    format!(", col +{}", app.preview_scroll_x)
+                } else {
+                    String::new()
+                };
                 format!(
-                    " {} — {} ({}{} lines) ",
-                    selected_name, tp.syntax_name, tp.line_count, trunc
+                    " {} — {} ({}{} lines{}) ",
+                    selected_name, tp.syntax_name, tp.line_count, trunc, col_note
                 )
             }
-            PreviewContent::Archive(ar) => format!(
-                " {} — {} ({} entries) ",
-                selected_name, ar.format, ar.total_entries
-            ),
+            PreviewContent::Archive(ar) => {
+                let col_note = if app.preview_scroll_x > 0 {
+                    format!(", col +{}", app.preview_scroll_x)
+                } else {
+                    String::new()
+                };
+                format!(
+                    " {} — {} ({} entries{}) ",
+                    selected_name, ar.format, ar.total_entries, col_note
+                )
+            }
             PreviewContent::Image { meta, .. } => format!(
                 " {} — {}x{} {} ",
                 selected_name, meta.width, meta.height, meta.format
@@ -1901,6 +1914,7 @@ fn render_preview(
     );
 
     let inner = block.inner(area);
+    app.preview_inner_area = inner;
     frame.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
@@ -1915,6 +1929,8 @@ fn render_preview(
 
     let video_playing = app.video_playing;
     let live_video_frame = app.video_frame.as_ref();
+    let preview_sel = app.preview_selection.map(PreviewSelection::ordered);
+    let theme = app.config.theme.clone();
 
     match &mut app.preview {
         PreviewState::Empty => {
@@ -1966,17 +1982,65 @@ fn render_preview(
                 }
             }
             PreviewContent::Text(tp) => {
-                let p = Paragraph::new(tp.text.clone()).scroll((app.preview_scroll, 0));
-                frame.render_widget(p, inner);
+                let start = app.preview_scroll as usize;
+                let max_rows = inner.height as usize;
+                let max_cols = inner.width as usize;
+                let skip_x = app.preview_scroll_x as usize;
+                let visible: Vec<Line<'static>> = tp
+                    .text
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(max_rows)
+                    .map(|(line_idx, line)| {
+                        let visual_cells = preview_sel.and_then(|(s, e)| {
+                            if line_idx < s.line || line_idx > e.line {
+                                return None;
+                            }
+                            let line_w = line.width();
+                            let c_start = if line_idx == s.line { s.col } else { 0 };
+                            let c_end = if line_idx == e.line {
+                                (e.col + 1).min(line_w.max(c_start + 1))
+                            } else {
+                                line_w.max(c_start + 1)
+                            };
+                            Some((c_start, c_end))
+                        });
+                        if visual_cells.is_some() {
+                            Line::from(slice_and_overlay_spans(
+                                &line.spans,
+                                skip_x,
+                                max_cols,
+                                visual_cells,
+                                &[],
+                                false,
+                                &theme,
+                            ))
+                        } else if skip_x == 0 {
+                            line.clone()
+                        } else {
+                            Line::from(slice_spans_horizontal(&line.spans, skip_x, max_cols))
+                        }
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(visible), inner);
             }
             PreviewContent::Archive(ar) => {
-                let mut lines: Vec<Line> = ar
+                let start = app.preview_scroll as usize;
+                let max_rows = inner.height as usize;
+                let max_cols = inner.width as usize;
+                let skip_x = app.preview_scroll_x as usize;
+                let mut lines: Vec<Line<'static>> = ar
                     .entries
                     .iter()
-                    .map(|item| {
+                    .enumerate()
+                    .skip(start)
+                    .take(max_rows)
+                    .map(|(line_idx, item)| {
                         let style = if item.is_dir {
                             Style::default()
-                                .fg(app.config.theme.dir)
+                                .fg(theme.dir)
                                 .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(Color::White)
@@ -1985,24 +2049,56 @@ fn render_preview(
                             .size
                             .map(|s| format!("  ({})", format_size(s)))
                             .unwrap_or_default();
-                        Line::from(vec![
+                        let spans = vec![
                             Span::raw(" "),
                             Span::styled(item.name.clone(), style),
                             Span::styled(size_part, Style::default().fg(Color::DarkGray)),
-                        ])
+                        ];
+                        let visual_cells = preview_sel.and_then(|(s, e)| {
+                            if line_idx < s.line || line_idx > e.line {
+                                return None;
+                            }
+                            let line_w = spans_width(&spans);
+                            let c_start = if line_idx == s.line { s.col } else { 0 };
+                            let c_end = if line_idx == e.line {
+                                (e.col + 1).min(line_w.max(c_start + 1))
+                            } else {
+                                line_w.max(c_start + 1)
+                            };
+                            Some((c_start, c_end))
+                        });
+                        if visual_cells.is_some() {
+                            Line::from(slice_and_overlay_spans(
+                                &spans,
+                                skip_x,
+                                max_cols,
+                                visual_cells,
+                                &[],
+                                false,
+                                &theme,
+                            ))
+                        } else if skip_x == 0 {
+                            Line::from(spans)
+                        } else {
+                            Line::from(slice_spans_horizontal(&spans, skip_x, max_cols))
+                        }
                     })
                     .collect();
-                if ar.truncated {
-                    lines.push(Line::from(Span::styled(
+                if ar.truncated && lines.len() < max_rows && start <= ar.entries.len() {
+                    let spans = vec![Span::styled(
                         format!(
                             " ... {} more entries",
                             ar.total_entries.saturating_sub(ar.entries.len())
                         ),
                         Style::default().fg(Color::DarkGray),
-                    )));
+                    )];
+                    lines.push(if skip_x == 0 {
+                        Line::from(spans)
+                    } else {
+                        Line::from(slice_spans_horizontal(&spans, skip_x, max_cols))
+                    });
                 }
-                let p = Paragraph::new(lines).scroll((app.preview_scroll, 0));
-                frame.render_widget(p, inner);
+                frame.render_widget(Paragraph::new(lines), inner);
             }
             PreviewContent::Image { protocol, .. } => {
                 let image_widget = StatefulImage::default().resize(Resize::Fit(None));
@@ -3359,7 +3455,10 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemeConfig, border_type: Border
         ("~", "Jump to home directory"),
         ("/  /  Esc", "Live filter directory / clear filter"),
         ("Ctrl-f", "Recursive fuzzy file finder"),
-        ("J / K / PgDn / PgUp", "Scroll text / archive / PDF preview"),
+        ("J / K / PgDn / PgUp", "Scroll text / archive / PDF preview vertically"),
+        ("H / L / Shift-←/→", "Scroll preview horizontally (or touchpad swipe / Shift+wheel)"),
+        ("Drag / Ctrl+Shift+C/V", "Select text in preview/editor; y or Ctrl+Shift+C/V copy/paste"),
+        ("Editor: zh/zl/zH/zL", "Scroll editor horizontally (or Shift-←/→ / touchpad swipe)"),
         ("P", "Play / pause inline video preview"),
         (".", "Toggle hidden files"),
         ("s", "Cycle sort mode (name, size, mtime, ext)"),
@@ -3830,5 +3929,134 @@ mod tests {
         assert!(rsync_str.contains("Rsync — 2 excluded"));
         assert!(rsync_str.contains("*.log"));
         assert!(rsync_str.contains("target/"));
+    }
+
+    #[test]
+    fn horizontal_scroll_reveals_end_of_long_lines_in_preview_and_editor() {
+        let dir = TempDir::new().unwrap();
+        let long_line = format!("{}TAIL_MARKER", "a".repeat(90));
+        let file = dir.path().join("wide.rs");
+        fs::write(&file, format!("short\n{long_line}\n")).unwrap();
+
+        let mut app = App::new(dir.path().to_path_buf(), crate::config::Config::default()).unwrap();
+        app.preview = PreviewState::Ready(Box::new(PreviewContent::Text(
+            crate::preview::text::TextPreview {
+                text: ratatui::text::Text::from(vec![
+                    Line::from("short"),
+                    Line::from(long_line.clone()),
+                ]),
+                syntax_name: "Rust".to_string(),
+                line_count: 2,
+                truncated: false,
+            },
+        )));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let before: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!before.contains("TAIL_MARKER"));
+
+        // Scroll preview right to the end of the long line.
+        app.scroll_preview_horizontal(200);
+        assert!(app.preview_scroll_x > 0);
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let after: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(after.contains("TAIL_MARKER"));
+        assert!(after.contains("col +"));
+
+        // Now open the same file in Project Editor with cursor on line 0 ("short").
+        app.open_file_in_editor(file, None).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        let ed_before: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!ed_before.contains("TAIL_MARKER"));
+
+        // Scroll editor horizontally even though cursor is on the short line 0.
+        app.editor
+            .scroll_viewport_x(200, app.config.project.tab_width);
+        let expected_sx = app.editor.active_buffer().unwrap().scroll_x;
+        assert!(expected_sx > 0);
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+        // Redraw must NOT snap scroll_x back to 0!
+        assert_eq!(app.editor.active_buffer().unwrap().scroll_x, expected_sx);
+        let ed_after: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(ed_after.contains("TAIL_MARKER"));
+    }
+
+    #[test]
+    fn preview_selection_highlights_selected_cells_with_accent_bg() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("note.txt"), "hello world\n").unwrap();
+
+        let mut app = App::new(dir.path().to_path_buf(), crate::config::Config::default()).unwrap();
+        app.preview = PreviewState::Ready(Box::new(PreviewContent::Text(
+            crate::preview::text::TextPreview {
+                text: ratatui::text::Text::from(vec![Line::from("hello world")]),
+                syntax_name: "Plain Text".to_string(),
+                line_count: 1,
+                truncated: false,
+            },
+        )));
+        app.preview_selection = Some(PreviewSelection {
+            anchor: crate::app::PreviewPos { line: 0, col: 6 },
+            cursor: crate::app::PreviewPos { line: 0, col: 10 },
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &mut app, None);
+            })
+            .unwrap();
+
+        let accent = app.config.theme.accent;
+        let inner = app.preview_inner_area;
+        // 'w' at col 6 inside preview inner area should be highlighted with accent bg.
+        let cell_w = &terminal.backend().buffer()[(inner.x + 6, inner.y)];
+        assert_eq!(cell_w.symbol(), "w");
+        assert_eq!(cell_w.bg, accent);
+        // 'h' at col 0 should NOT have accent bg.
+        let cell_h = &terminal.backend().buffer()[(inner.x, inner.y)];
+        assert_eq!(cell_h.symbol(), "h");
+        assert_ne!(cell_h.bg, accent);
     }
 }

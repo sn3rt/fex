@@ -2352,6 +2352,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "new_dir" => Some(Action::StartNewDir),
         "scroll_preview_down" => Some(Action::ScrollPreview(8)),
         "scroll_preview_up" => Some(Action::ScrollPreview(-8)),
+        "scroll_preview_left" => Some(Action::ScrollPreviewHorizontal(-8)),
+        "scroll_preview_right" => Some(Action::ScrollPreviewHorizontal(8)),
         "help" => Some(Action::ToggleHelp),
         "refresh" => Some(Action::Refresh),
         "calc_dir_sizes" | "dir_sizes" => Some(Action::CalcDirSizes),
