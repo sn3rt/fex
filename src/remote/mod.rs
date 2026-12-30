@@ -16,7 +16,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::fs_entry::{FileEntry, FileKind, SortMode, sort_entries};
-use crate::ops::{ProgressReporter, TransferKind, TransferProgress};
+use crate::ops::{ProgressReporter, TransferKind, TransferProgress, private_tempdir_in};
 use crate::remote::sftp::{SftpClient, SftpStatusError, join_remote_path};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -33,6 +33,23 @@ impl SshTarget {
     /// Parses `ssh://[user@]host[:port][/path]`, `[user@]host:/path`, or a bare host alias
     /// (e.g. from `~/.ssh/config`) when `allow_bare` is true.
     pub fn parse(raw: &str, allow_bare: bool) -> Option<Self> {
+        let target = Self::parse_inner(raw, allow_bare)?;
+        let valid = |part: &str| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '\\' | '@' | '"' | '\'' | '`' | '$' | ';' | '&' | '|' | '<' | '>'
+                        )
+                })
+        };
+        (valid(&target.host) && target.user.as_deref().is_none_or(valid)).then_some(target)
+    }
+
+    fn parse_inner(raw: &str, allow_bare: bool) -> Option<Self> {
         let s = raw.trim();
         if s.is_empty() {
             return None;
@@ -325,6 +342,7 @@ enum SftpCommand {
         reply: oneshot::Sender<Result<(Vec<u8>, bool)>>,
     },
     DownloadFile {
+        expected_size: u64,
         remote_path: String,
         local_path: PathBuf,
         progress: Option<(mpsc::UnboundedSender<TransferProgress>, String, String, u64)>,
@@ -412,34 +430,22 @@ pub struct SshSession {
     pub id: u64,
     pub target: SshTarget,
     pub remote_home: PathBuf,
-    control_socket: PathBuf,
-    cache_dir: PathBuf,
+    control_dir: tempfile::TempDir,
+    cache_dir: tempfile::TempDir,
     sftp_tx: mpsc::UnboundedSender<SftpCommand>,
 }
 
 impl SshSession {
-    fn make_control_socket(target: &SshTarget, id: u64) -> Result<PathBuf> {
-        // Keep socket path short (< 90 bytes) for Unix domain socket SUN_LEN limits.
-        let base = std::env::var("XDG_RUNTIME_DIR")
-            .ok()
+    fn make_control_dir() -> Result<tempfile::TempDir> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("fex-ssh");
-        fs::create_dir_all(&base)
-            .with_context(|| format!("failed to create SSH socket dir {}", base.display()))?;
-        let mut h = DefaultHasher::new();
-        target.ssh_destination().hash(&mut h);
-        target.port.hash(&mut h);
-        std::process::id().hash(&mut h);
-        id.hash(&mut h);
-        Ok(base.join(format!("cm-{:012x}.sock", h.finish() & 0xFFFF_FFFF_FFFF)))
+            .unwrap_or_else(std::env::temp_dir);
+        private_tempdir_in(&base).context("failed to create private SSH socket directory")
     }
 
-    fn make_cache_dir(id: u64) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("fex-remote-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn control_socket(&self) -> PathBuf {
+        self.control_dir.path().join("cm")
     }
 
     /// Tries non-interactive key/agent auth (`BatchMode=yes`). Returns
@@ -450,8 +456,8 @@ impl SshSession {
         control_persist: u64,
     ) -> Result<ConnectOutcome> {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let sock = Self::make_control_socket(&target, id)?;
-        let _ = fs::remove_file(&sock);
+        let control_dir = Self::make_control_dir()?;
+        let sock = control_dir.path().join("cm");
 
         let mut cmd = Command::new("ssh");
         cmd.args([
@@ -474,7 +480,8 @@ impl SshSession {
             &format!("ControlPath={}", sock.display()),
         ]);
         target.push_port_args(&mut cmd);
-        cmd.arg(target.ssh_destination())
+        cmd.arg("--")
+            .arg(target.ssh_destination())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -496,7 +503,7 @@ impl SshSession {
             bail!("ssh failed: {msg}");
         }
 
-        let session = Self::open_on_existing_master(id, target, sock).await?;
+        let session = Self::open_on_existing_master(id, target, control_dir).await?;
         Ok(ConnectOutcome::Connected(Arc::new(session)))
     }
 
@@ -505,11 +512,12 @@ impl SshSession {
     pub fn establish_master_interactive(
         target: &SshTarget,
         control_persist: u64,
-    ) -> Result<(u64, PathBuf)> {
+    ) -> Result<(u64, tempfile::TempDir)> {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let sock = Self::make_control_socket(target, id)?;
+        let control_dir = Self::make_control_dir()?;
+        let sock = control_dir.path().join("cm");
         Self::establish_master_interactive_at(target, &sock, control_persist)?;
-        Ok((id, sock))
+        Ok((id, control_dir))
     }
 
     fn establish_master_interactive_at(
@@ -539,7 +547,7 @@ impl SshSession {
             &format!("ControlPath={}", sock.display()),
         ]);
         target.push_port_args_std(&mut cmd);
-        cmd.arg(target.ssh_destination());
+        cmd.arg("--").arg(target.ssh_destination());
 
         let status = cmd
             .status()
@@ -558,10 +566,11 @@ impl SshSession {
             "-O",
             "check",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args(&mut cmd);
-        cmd.arg(self.target.ssh_destination())
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -571,7 +580,7 @@ impl SshSession {
     /// Attempts to re-establish a dead ControlMaster non-interactively (keys / ssh-agent).
     /// Returns `Ok(true)` if reconnected, `Ok(false)` if interactive password/2FA auth is needed.
     pub async fn reconnect_master_non_interactive(&self, control_persist: u64) -> Result<bool> {
-        let _ = fs::remove_file(&self.control_socket);
+        let _ = fs::remove_file(self.control_socket());
         let mut cmd = Command::new("ssh");
         cmd.args([
             "-M",
@@ -590,10 +599,11 @@ impl SshSession {
             "-o",
             &format!("ControlPersist={control_persist}"),
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args(&mut cmd);
-        cmd.arg(self.target.ssh_destination())
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -622,7 +632,7 @@ impl SshSession {
     /// Re-establishes this session's ControlMaster interactively (must be called while
     /// the TUI is suspended in cooked terminal mode).
     pub fn reestablish_master_interactive(&self, control_persist: u64) -> Result<()> {
-        Self::establish_master_interactive_at(&self.target, &self.control_socket, control_persist)
+        Self::establish_master_interactive_at(&self.target, &self.control_socket(), control_persist)
     }
 
     pub async fn reopen_sftp_channel(&self) -> Result<()> {
@@ -646,8 +656,10 @@ impl SshSession {
         ]);
         target.push_port_args(&mut child);
         child
+            .arg("-s")
+            .arg("--")
             .arg(target.ssh_destination())
-            .args(["-s", "sftp"])
+            .arg("sftp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -676,9 +688,10 @@ impl SshSession {
     pub async fn open_on_existing_master(
         id: u64,
         target: SshTarget,
-        control_socket: PathBuf,
+        control_dir: tempfile::TempDir,
     ) -> Result<Self> {
-        let cache_dir = Self::make_cache_dir(id)?;
+        let control_socket = control_dir.path().join("cm");
+        let cache_dir = private_tempdir_in(std::env::temp_dir())?;
         let mut channel = Self::spawn_sftp_channel(&target, &control_socket).await?;
         let remote_home = PathBuf::from(
             channel
@@ -699,7 +712,7 @@ impl SshSession {
             id,
             target,
             remote_home,
-            control_socket,
+            control_dir,
             cache_dir,
             sftp_tx,
         })
@@ -823,7 +836,10 @@ impl SshSession {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_string());
-        let cached = self.cache_dir.join(format!("{:016x}-{name}", h.finish()));
+        let cached = self
+            .cache_dir
+            .path()
+            .join(format!("{:016x}-{name}", h.finish()));
         if let Ok(meta) = fs::metadata(&cached)
             && meta.len() == size
         {
@@ -838,6 +854,7 @@ impl SshSession {
         let transport = format!("SSH ← {}", self.display_label());
         self.sftp_tx
             .send(SftpCommand::DownloadFile {
+                expected_size: size,
                 remote_path: remote_path.to_string_lossy().into_owned(),
                 local_path: tmp.clone(),
                 progress: progress_tx.map(|tx| (tx, transport, name, size)),
@@ -1042,7 +1059,7 @@ impl SshSession {
                 r.set_current_item(name.clone());
             }
             let remote_cmd = format!(
-                "cp -a -- {} {}",
+                "cp -a -n -- {} {}",
                 shell_quote(&src.to_string_lossy()),
                 shell_quote(&dst.to_string_lossy())
             );
@@ -1107,11 +1124,11 @@ impl SshSession {
             "-o",
             "ControlMaster=no",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args(&mut cmd);
-        cmd.arg(self.target.ssh_destination())
-            .arg("--")
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .arg(shell_cmd)
             .stdin(Stdio::null())
             .stdout(stdout)
@@ -1123,7 +1140,8 @@ impl SshSession {
     /// Builds the `-e` SSH transport command passed to `rsync` so transfers reuse
     /// this session's authenticated OpenSSH ControlMaster socket.
     pub fn rsync_rsh_command(&self) -> String {
-        let sock = self.control_socket.to_string_lossy();
+        let socket = self.control_socket();
+        let sock = socket.to_string_lossy();
         let cp_arg = if sock.contains(' ') {
             shell_quote(&format!("ControlPath={sock}"))
         } else {
@@ -1154,11 +1172,11 @@ impl SshSession {
             "-o",
             "ControlMaster=no",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args(&mut cmd);
-        cmd.arg(self.target.ssh_destination())
-            .arg("--")
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .arg(shell_cmd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1177,11 +1195,11 @@ impl SshSession {
             "-o",
             "ControlMaster=no",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args(&mut cmd);
-        cmd.arg(self.target.ssh_destination())
-            .arg("--")
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .arg(format!(
                 "cat -- {}",
                 shell_quote(&remote_path.to_string_lossy())
@@ -1201,15 +1219,15 @@ impl SshSession {
             "-o",
             "ControlMaster=no",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args_std(&mut cmd);
         let remote_cmd = format!(
             "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l",
             shell_quote(&remote_cwd.to_string_lossy())
         );
-        cmd.arg(self.target.ssh_destination())
-            .arg("--")
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .arg(remote_cmd);
         cmd
     }
@@ -1226,7 +1244,7 @@ impl SshSession {
             "-o",
             "ControlMaster=no",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args_std(&mut cmd);
         let remote_cmd = format!(
@@ -1234,8 +1252,8 @@ impl SshSession {
             editor,
             shell_quote(&remote_file.to_string_lossy())
         );
-        cmd.arg(self.target.ssh_destination())
-            .arg("--")
+        cmd.arg("--")
+            .arg(self.target.ssh_destination())
             .arg(remote_cmd);
         cmd
     }
@@ -1294,17 +1312,17 @@ impl SshSession {
             "-O",
             "exit",
             "-o",
-            &format!("ControlPath={}", self.control_socket.display()),
+            &format!("ControlPath={}", self.control_socket().display()),
         ]);
         self.target.push_port_args_std(&mut cmd);
         let _ = cmd
+            .arg("--")
             .arg(self.target.ssh_destination())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = fs::remove_file(&self.control_socket);
-        let _ = fs::remove_dir_all(&self.cache_dir);
+        let _ = fs::remove_file(self.control_socket());
     }
 }
 
@@ -1430,6 +1448,7 @@ async fn run_sftp_actor(
                 let _ = reply.send(res);
             }
             SftpCommand::DownloadFile {
+                expected_size,
                 remote_path,
                 local_path,
                 progress,
@@ -1447,6 +1466,7 @@ async fn run_sftp_actor(
                     .download_file_with_progress(
                         &remote_path,
                         &local_path,
+                        Some(expected_size),
                         || reply.is_closed(),
                         |delta| {
                             if let Some(ref mut r) = reporter {
@@ -1469,6 +1489,7 @@ async fn run_sftp_actor(
                         .download_file_with_progress(
                             &remote_path,
                             &local_path,
+                            Some(expected_size),
                             || reply.is_closed(),
                             |delta| {
                                 if let Some(ref mut r) = reporter {
@@ -1504,7 +1525,7 @@ async fn run_sftp_actor(
                 });
                 let res = channel
                     .client
-                    .upload_file_with_progress(&local_path, &remote_path, |delta| {
+                    .upload_file_with_progress(&local_path, &remote_path, true, |delta| {
                         if let Some(ref mut r) = reporter {
                             r.add_bytes(delta);
                         }
@@ -1870,6 +1891,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_option_like_ssh_targets() {
+        for raw in [
+            "-host",
+            "user@-host",
+            "ssh://-host/path",
+            "-user@host:/path",
+            "ssh://two hosts/file",
+            "ssh://user@host\nother/path",
+        ] {
+            assert!(SshTarget::parse(raw, true).is_none(), "{raw}");
+        }
+        assert!(SshTarget::parse("ssh://user@[::1]:2222/a b", true).is_some());
+    }
+
+    #[test]
     fn parses_ssh_targets_in_url_scp_and_bare_forms() {
         let t1 = SshTarget::parse("ssh://alice@prod:2222/var/log", false).unwrap();
         assert_eq!(t1.user.as_deref(), Some("alice"));
@@ -2005,10 +2041,17 @@ Host prod
                 initial_path: None,
             },
             remote_home: dir.path().to_path_buf(),
-            control_socket: dir.path().join("unused.sock"),
-            cache_dir: dir.path().join("cache"),
+            control_dir: private_tempdir_in(std::env::temp_dir()).unwrap(),
+            cache_dir: private_tempdir_in(std::env::temp_dir()).unwrap(),
             sftp_tx,
         });
+
+        // The size limit must also be enforced on the actor path without a progress reporter.
+        assert!(session.fetch_to_cache(&big, 1024, None).await.is_err());
+        assert_eq!(
+            std::fs::read_dir(session.cache_dir.path()).unwrap().count(),
+            0
+        );
 
         // Rapidly start and abort 25 overlapping SFTP requests, simulating fast j/k preview scrolling.
         for _ in 0..25 {

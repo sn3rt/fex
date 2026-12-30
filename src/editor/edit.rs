@@ -484,24 +484,32 @@ fn leading_whitespace(rope: &Rope, line: usize) -> String {
         .collect()
 }
 
-/// Atomically writes `rope` to `path` (temp file in same directory + rename),
-/// falling back to direct `fs::write` if atomic staging isn't permitted.
+/// Keep the staging file private until its contents are complete. Never fall
+/// back to a truncating write if staging or permission preservation fails.
 pub fn write_rope_to_disk(rope: &Rope, path: &Path) -> Result<()> {
-    let content = rope.to_string();
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("buffer");
-        let tmp = parent.join(format!(".{file_name}.fex-tmp-{}", std::process::id()));
-        if fs::write(&tmp, &content).is_ok() {
-            if fs::rename(&tmp, path).is_ok() {
-                return Ok(());
-            }
-            let _ = fs::remove_file(&tmp);
-        }
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mode = match fs::metadata(path) {
+        Ok(meta) => Some(meta.permissions().mode() & 0o777),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to stage save in {}", parent.display()))?;
+    rope.write_to(tmp.as_file_mut())?;
+    if let Some(mode) = mode {
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        tmp.persist(path)
+    } else {
+        tmp.persist_noclobber(path)
     }
-    fs::write(path, &content).with_context(|| format!("failed to write {}", path.display()))
+    .with_context(|| format!("failed to save {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -579,6 +587,22 @@ mod tests {
         )
         .is_some());
         assert_eq!(rope.to_string(), "one\nthree\n");
+    }
+
+    #[test]
+    fn save_preserves_private_and_executable_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("config");
+        fs::write(&file, "old").unwrap();
+        for mode in [0o600, 0o750] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            write_rope_to_disk(&Rope::from_str("new"), &file).unwrap();
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
     }
 
     #[test]

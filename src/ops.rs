@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,6 +17,13 @@ use crate::config::{CliOverrides, DragCommand, executable_on_path};
 use crate::drop::paths_to_uri_list;
 use crate::fs_entry::{FileKind, format_size};
 use crate::remote::SshSession;
+
+pub fn private_tempdir_in(parent: impl AsRef<Path>) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("fex-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
 
 const LOCAL_COPY_BUF_BYTES: usize = 256 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
@@ -341,6 +348,33 @@ impl Clipboard {
     }
 }
 
+// A name chosen by unique_dest_path is only a suggestion until the OS
+// atomically reserves it. Never replace a racing file or dangling symlink.
+pub fn rename_noreplace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, src.as_ref(), CWD, dst.as_ref(), RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )))]
+    {
+        Err(std::io::Error::other(
+            "atomic no-replace rename unavailable on this platform",
+        ))
+    }
+}
+
 pub fn unique_dest_path(dest_dir: &Path, name: &OsStr) -> PathBuf {
     let candidate = dest_dir.join(name);
     if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
@@ -434,8 +468,12 @@ fn copy_file_chunked(
 ) -> Result<()> {
     let mut reader =
         fs::File::open(src).with_context(|| format!("failed to open {}", src.display()))?;
-    let mut writer =
-        fs::File::create(dst).with_context(|| format!("failed to create {}", dst.display()))?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)
+        .with_context(|| format!("failed to create {}", dst.display()))?;
     let mut buf = vec![0u8; LOCAL_COPY_BUF_BYTES];
 
     let copy_res: Result<()> = (|| {
@@ -465,8 +503,22 @@ fn copy_file_chunked(
         return Err(err);
     }
 
-    let _ = fs::set_permissions(dst, src_meta.permissions());
+    writer.set_permissions(fs::Permissions::from_mode(
+        src_meta.permissions().mode() & 0o777,
+    ))?;
     Ok(())
+}
+
+fn copy_into_new_destination(
+    src: &Path,
+    dst: &Path,
+    reporter: &mut Option<&mut ProgressReporter>,
+) -> Result<()> {
+    let stage = private_tempdir_in(dst.parent().context("missing copy destination")?)?;
+    let item = stage.path().join("item");
+    copy_path_recursive_inner(src, &item, reporter)?;
+    rename_noreplace(item, dst)
+        .with_context(|| format!("failed to publish copy to {}", dst.display()))
 }
 
 fn copy_path_recursive_inner(
@@ -494,7 +546,9 @@ fn copy_path_recursive_inner(
     }
 
     if meta.is_dir() {
-        fs::create_dir_all(dst)
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dst)
             .with_context(|| format!("failed to create directory {}", dst.display()))?;
         for entry in
             fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))?
@@ -504,6 +558,10 @@ fn copy_path_recursive_inner(
             let child_dst = dst.join(entry.file_name());
             copy_path_recursive_inner(&child_src, &child_dst, reporter)?;
         }
+        fs::set_permissions(
+            dst,
+            fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
+        )?;
         return Ok(());
     }
 
@@ -565,7 +623,7 @@ pub fn copy_entries_with_progress(
         };
         let dst = unique_dest_path(dest_dir, name);
         let mut rep = reporter_owner.as_mut();
-        copy_path_recursive_inner(src, &dst, &mut rep)?;
+        copy_into_new_destination(src, &dst, &mut rep)?;
         count += 1;
     }
     if let Some(ref mut r) = reporter_owner {
@@ -608,7 +666,7 @@ pub fn move_entries_with_progress(
             r.set_current_item(name.to_string_lossy().into_owned());
         }
         let dst = unique_dest_path(dest_dir, name);
-        match fs::rename(src, &dst) {
+        match rename_noreplace(src, &dst) {
             Ok(()) => {
                 if let Some(ref mut r) = reporter_owner {
                     r.finish_file();
@@ -625,7 +683,7 @@ pub fn move_entries_with_progress(
                     r.emit_now();
                 }
                 let mut rep = reporter_owner.as_mut();
-                copy_path_recursive_inner(src, &dst, &mut rep)?;
+                copy_into_new_destination(src, &dst, &mut rep)?;
                 remove_path(src)?;
             }
             Err(err) => {
@@ -863,10 +921,10 @@ pub fn apply_bulk_rename(originals: &[PathBuf], new_names: &[String]) -> Result<
             }
             attempt += 1;
         };
-        if let Err(err) = fs::rename(&src, &tmp) {
+        if let Err(err) = rename_noreplace(&src, &tmp) {
             // Roll back any already-staged entries.
             for (orig_src, orig_tmp, _) in staged.into_iter().rev() {
-                let _ = fs::rename(orig_tmp, orig_src);
+                let _ = rename_noreplace(orig_tmp, orig_src);
             }
             return Err(err)
                 .with_context(|| format!("failed to stage rename for {}", src.display()));
@@ -877,7 +935,7 @@ pub fn apply_bulk_rename(originals: &[PathBuf], new_names: &[String]) -> Result<
     // Phase 2: move staged entries to their final destinations.
     let count = staged.len();
     for (_, tmp, dst) in staged {
-        fs::rename(&tmp, &dst)
+        rename_noreplace(&tmp, &dst)
             .with_context(|| format!("failed to finalize rename to {}", dst.display()))?;
     }
 
@@ -1138,7 +1196,7 @@ pub fn rename_entry(src: &Path, new_name: &str) -> Result<PathBuf> {
     if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
         bail!("'{}' already exists", valid);
     }
-    fs::rename(src, &dst)
+    rename_noreplace(src, &dst)
         .with_context(|| format!("failed to rename {} to {}", src.display(), dst.display()))?;
     Ok(dst)
 }
@@ -1149,7 +1207,8 @@ pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf> {
     if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
         bail!("'{}' already exists", valid);
     }
-    fs::File::create(&dst).with_context(|| format!("failed to create file {}", dst.display()))?;
+    fs::File::create_new(&dst)
+        .with_context(|| format!("failed to create file {}", dst.display()))?;
     Ok(dst)
 }
 
@@ -1168,6 +1227,32 @@ pub fn create_dir(dir: &Path, name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn temporary_workspaces_are_private_and_cleaned_up() {
+        let root = TempDir::new().unwrap();
+        let dir = private_tempdir_in(root.path()).unwrap();
+        let path = dir.path().to_owned();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_destinations_are_never_replaced() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let target = dir.path().join("target");
+        let dst = dir.path().join("dst");
+        fs::write(&src, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        symlink(&target, &dst).unwrap();
+        assert!(copy_path_recursive_inner(&src, &dst, &mut None).is_err());
+        assert!(rename_noreplace(&src, &dst).is_err());
+        assert!(create_file(dir.path(), "dst").is_err());
+        assert!(dst.is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+    }
 
     #[test]
     fn copy_handles_files_dirs_and_collisions() {

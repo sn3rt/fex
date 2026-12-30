@@ -279,7 +279,8 @@ impl RsyncModalState {
 
     pub fn to_options(&self) -> RsyncOptions {
         let excludes = self.excluded_rules();
-        let remove_source_files = self.clip.is_cut && !self.dry_run && !excludes.is_empty();
+        // Let rsync remove only files whose transfer it has confirmed.
+        let remove_source_files = self.clip.is_cut && !self.dry_run;
         RsyncOptions {
             excludes,
             compress: self.compress,
@@ -506,7 +507,7 @@ fn append_common_rsync_flags(cmd: &mut Command, opts: &RsyncOptions, use_seclude
         cmd.arg("--filter=:- .gitignore");
     }
     if opts.remove_source_files {
-        cmd.arg("--remove-source-files");
+        cmd.args(["--checksum", "--remove-source-files"]);
     }
     for rule in &opts.excludes {
         cmd.arg(format!("--exclude={rule}"));
@@ -751,6 +752,7 @@ pub async fn run_rsync_same_host_remote(
         args.push(shell_quote("--filter=:- .gitignore"));
     }
     if opts.remove_source_files {
+        args.push("--checksum".to_string());
         args.push("--remove-source-files".to_string());
     }
     for rule in &opts.excludes {
@@ -842,6 +844,43 @@ mod tests {
         modal.add_custom_pattern("*.log");
         assert_eq!(modal.excluded_count(), 2);
         assert_eq!(modal.excluded_rules()[0], "*.log");
+    }
+
+    #[tokio::test]
+    async fn cut_preserves_gitignored_files_and_dry_run_changes_nothing() {
+        if !executable_on_path("rsync") {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let src = root.path().join("project");
+        let dst = root.path().join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join(".gitignore"), "private.txt\n").unwrap();
+        fs::write(src.join("private.txt"), "keep").unwrap();
+        fs::write(src.join("public.txt"), "transfer").unwrap();
+        let mut modal = RsyncModalState::new(
+            1,
+            Clipboard::cut_local(vec![src.clone()]),
+            dst.clone(),
+            None,
+        );
+        modal.respect_gitignore = true;
+        modal.dry_run = true;
+        assert!(!modal.to_options().remove_source_files);
+        run_rsync_local(&modal.clip.paths, &dst, &modal.to_options(), None)
+            .await
+            .unwrap();
+        assert!(src.join("public.txt").exists());
+        assert!(!dst.join("project").exists());
+        modal.dry_run = false;
+        run_rsync_local(&modal.clip.paths, &dst, &modal.to_options(), None)
+            .await
+            .unwrap();
+        assert!(!src.join("public.txt").exists());
+        assert!(dst.join("project/public.txt").exists());
+        assert_eq!(fs::read(src.join("private.txt")).unwrap(), b"keep");
+        assert!(!dst.join("project/private.txt").exists());
     }
 
     #[tokio::test]

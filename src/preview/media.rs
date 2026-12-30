@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::UNIX_EPOCH;
@@ -328,7 +329,7 @@ pub fn format_duration(secs: f64) -> String {
 }
 
 fn ensure_thumbnail_cache_dir() -> Result<PathBuf> {
-    let mut candidates = Vec::with_capacity(3);
+    let mut candidates = Vec::with_capacity(2);
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
@@ -344,11 +345,14 @@ fn ensure_thumbnail_cache_dir() -> Result<PathBuf> {
                 .join("thumbs"),
         );
     }
-    candidates.push(std::env::temp_dir().join("fex-thumbs"));
 
     let mut last_err = None;
     for dir in candidates {
-        match fs::create_dir_all(&dir) {
+        match fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+        {
             Ok(()) => return Ok(dir),
             Err(err) => last_err = Some((dir, err)),
         }
@@ -427,7 +431,9 @@ pub async fn extract_video_thumbnail(path: &Path, duration_secs: Option<f64>) ->
         return Ok(cache_path);
     }
 
-    let tmp_path = cache_path.with_extension(format!("part-{}.jpg", std::process::id()));
+    let stage =
+        crate::ops::private_tempdir_in(cache_path.parent().context("missing cache directory")?)?;
+    let tmp_path = stage.path().join("thumb.jpg");
     let seek = match duration_secs {
         Some(d) if d > 2.0 => (d * 0.1).clamp(1.0, 10.0),
         _ => 0.0,
@@ -440,6 +446,7 @@ pub async fn extract_video_thumbnail(path: &Path, duration_secs: Option<f64>) ->
         first_try?;
     }
 
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp_path, &cache_path).with_context(|| {
         format!(
             "failed to finalize cached thumbnail {}",
@@ -457,7 +464,9 @@ pub async fn extract_audio_cover(path: &Path) -> Result<PathBuf> {
         return Ok(cache_path);
     }
 
-    let tmp_path = cache_path.with_extension(format!("part-{}.jpg", std::process::id()));
+    let stage =
+        crate::ops::private_tempdir_in(cache_path.parent().context("missing cache directory")?)?;
+    let tmp_path = stage.path().join("thumb.jpg");
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
         .arg(path)
@@ -481,6 +490,7 @@ pub async fn extract_audio_cover(path: &Path) -> Result<PathBuf> {
         bail!("ffmpeg produced empty cover art");
     }
 
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp_path, &cache_path)?;
     Ok(cache_path)
 }
@@ -518,8 +528,9 @@ pub async fn render_pdf_page_image(path: &Path) -> Result<PathBuf> {
         return Ok(cache_path);
     }
 
-    let tmp_prefix = dir.join(format!("{key}-part-{}", std::process::id()));
-    let expected_png = dir.join(format!("{key}-part-{}.png", std::process::id()));
+    let stage = crate::ops::private_tempdir_in(&dir)?;
+    let tmp_prefix = stage.path().join("page");
+    let expected_png = tmp_prefix.with_extension("png");
 
     let status = Command::new("pdftoppm")
         .args([
@@ -552,6 +563,7 @@ pub async fn render_pdf_page_image(path: &Path) -> Result<PathBuf> {
         bail!("pdftoppm produced empty PNG");
     }
 
+    fs::set_permissions(&expected_png, fs::Permissions::from_mode(0o600))?;
     fs::rename(&expected_png, &cache_path)?;
     Ok(cache_path)
 }
@@ -634,6 +646,10 @@ mod tests {
             .await
             .unwrap();
         assert!(thumb.exists());
+        assert_eq!(
+            fs::metadata(&thumb).unwrap().permissions().mode() & 0o077,
+            0
+        );
         let (decoded, thumb_meta) = load_image(&thumb).unwrap();
         assert_eq!(decoded.width(), 160);
         assert_eq!(thumb_meta.height, 120);

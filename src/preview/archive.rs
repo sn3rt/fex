@@ -64,7 +64,10 @@ fn read_zip(path: &Path) -> Result<ArchivePreview> {
     for idx in 0..total_entries.min(MAX_ARCHIVE_ENTRIES) {
         if let Ok(item) = archive.by_index(idx) {
             entries.push(ArchiveItem {
-                name: item.name().to_string(),
+                name: item
+                    .name()
+                    .map(|n| n.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(item.name_raw()).into_owned()),
                 size: (!item.is_dir()).then_some(item.size()),
                 is_dir: item.is_dir(),
             });

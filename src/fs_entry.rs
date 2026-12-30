@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 
 use crate::dir_size::DirSizeValue;
 
@@ -283,8 +283,9 @@ pub fn format_time(time: Option<SystemTime>) -> String {
     let Some(t) = time else {
         return "-".to_string();
     };
-    let dt: DateTime<Local> = t.into();
-    dt.format("%Y-%m-%d %H:%M").to_string()
+    ZonedDateTime::try_from(t)
+        .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| "-".to_string())
 }
 
 pub fn abbreviate_home(path: &Path) -> String {
@@ -377,6 +378,15 @@ mod tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(ext_names, vec!["a_large.rs", "b_small.txt"]);
+    }
+
+    #[test]
+    fn formats_local_timestamps_to_the_minute() {
+        assert_eq!(format_time(None), "-");
+        let timestamp = format_time(Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(timestamp.len(), 16);
+        assert_eq!(&timestamp[10..11], " ");
+        assert_eq!(&timestamp[13..14], ":");
     }
 
     #[test]

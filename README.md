@@ -91,6 +91,13 @@ nix build        # builds ./result/bin/fex with ffmpeg & poppler-utils wrapped
 | `R` / `Ctrl-r` | Reload directory |
 | `?` / `q` | Toggle help / quit |
 
+## Transfer safety
+
+- Use `Ctrl-p` to open rsync options after copying or cutting. Direct rsync cuts remove only files rsync confirms were transferred. Empty source directories and excluded files stay in place. Filtered transfers between two different SSH hosts keep all originals because the transfer runs in two stages.
+- SFTP downloads reject invalid UTF-8 names, duplicate entries, and symlinks with absolute paths or parent components. If a file changes size during download, refresh the listing before retrying.
+- The built-in editor preserves existing Unix read, write, and execute permissions on save. Saving requires permission to create a temporary file in the destination directory.
+- Cached media previews need a writable `$XDG_CACHE_HOME` or `~/.cache`.
+
 ## Lua Configuration & Plugins
 
 Create `~/.config/fex/init.lua` (see [examples/init.lua](examples/init.lua) for a full template):

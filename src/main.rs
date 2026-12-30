@@ -3116,8 +3116,14 @@ fn run_suspend_action(
         }
         SuspendAction::BulkRename(targets) => {
             let editor = resolve_default_editor(app.config.editor.as_deref());
-            let tmp_path =
-                std::env::temp_dir().join(format!("fex-bulk-rename-{}.txt", std::process::id()));
+            let stage = match ops::private_tempdir_in(std::env::temp_dir()) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    app.set_error(format!("Bulk rename failed: {err}"));
+                    return;
+                }
+            };
+            let tmp_path = stage.path().join("rename.txt");
             let initial_lines = targets
                 .iter()
                 .map(|p| {
@@ -3142,7 +3148,6 @@ fn run_suspend_action(
                 .stderr(Stdio::inherit())
                 .status();
             if let Err(err) = reenter_terminal(terminal, app.config.mouse) {
-                let _ = std::fs::remove_file(&tmp_path);
                 app.set_error(format!("Terminal restore error: {err}"));
                 return;
             }
@@ -3167,7 +3172,6 @@ fn run_suspend_action(
                 Ok(s) => app.set_error(format!("'{editor}' exited with {s}; rename cancelled")),
                 Err(err) => app.set_error(format!("Failed to launch '{editor}': {err}")),
             }
-            let _ = std::fs::remove_file(&tmp_path);
         }
         SuspendAction::Subshell => {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
@@ -3241,11 +3245,12 @@ async fn execute_suspend_flow(
             *watch_deadline = None;
 
             match master_res {
-                Ok((id, sock)) => {
+                Ok((id, control_dir)) => {
                     app.set_info(format!("Opening SFTP on {}...", target.display_label()));
                     let tx = channels.ssh_connect_tx.clone();
                     tokio::spawn(async move {
-                        let res = match SshSession::open_on_existing_master(id, target, sock).await
+                        let res = match SshSession::open_on_existing_master(id, target, control_dir)
+                            .await
                         {
                             Ok(sess) => {
                                 let sess = Arc::new(sess);
@@ -3666,7 +3671,7 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
         } => {
             let is_cut = clip.is_cut;
             let dry_run = opts.dry_run;
-            let has_excludes = !opts.excludes.is_empty();
+            let has_excludes = opts.respect_gitignore || !opts.excludes.is_empty();
             let sources = clip.paths;
 
             let format_summary = |outcome: rsync::RsyncOutcome, route: &str| {
@@ -3701,9 +3706,6 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         .await
                         {
                             Ok(outcome) => {
-                                if is_cut && !dry_run && !has_excludes {
-                                    let _ = ops::delete_entries(&sources);
-                                }
                                 TaskResult::Ok {
                                     message: format_summary(outcome, "locally"),
                                     select_path: None,
@@ -3728,9 +3730,6 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         .await
                         {
                             Ok(outcome) => {
-                                if is_cut && !dry_run && !has_excludes {
-                                    let _ = ops::delete_entries(&sources);
-                                }
                                 TaskResult::Ok {
                                     message: format_summary(outcome, &format!("to {label}")),
                                     select_path: None,
@@ -3755,9 +3754,6 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         .await
                         {
                             Ok(outcome) => {
-                                if is_cut && !dry_run && !has_excludes {
-                                    let _ = src_sess.delete_entries(&sources).await;
-                                }
                                 TaskResult::Ok {
                                     message: format_summary(outcome, &format!("from {label}")),
                                     select_path: None,
@@ -3784,9 +3780,6 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         .await
                         {
                             Ok(outcome) => {
-                                if is_cut && !dry_run && !has_excludes {
-                                    let _ = dst_sess.delete_entries(&sources).await;
-                                }
                                 TaskResult::Ok {
                                     message: format_summary(outcome, &format!("on {label}")),
                                     select_path: None,
@@ -3802,7 +3795,7 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                     let src_label = src_sess.display_label();
                     let dst_label = dst_sess.display_label();
                     tokio::spawn(async move {
-                        let Ok(stage) = tempfile::TempDir::new() else {
+                        let Ok(stage) = ops::private_tempdir_in(std::env::temp_dir()) else {
                             let _ = tx
                                 .send(TaskResult::Err("Failed to create temp staging dir".into()));
                             return;
@@ -3830,7 +3823,6 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                             .filter_map(|s| s.file_name().map(|n| stage.path().join(n)))
                             .collect();
                         let mut ul_opts = opts.clone();
-                        ul_opts.excludes.clear();
                         ul_opts.remove_source_files = false;
                         let res = match rsync::run_rsync_upload(
                             &staged_sources,
@@ -3843,16 +3835,24 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         {
                             Ok(mut outcome) => {
                                 outcome.excluded_count = opts.excludes.len();
-                                if is_cut && !dry_run && !has_excludes {
-                                    let _ = src_sess.delete_entries(&sources).await;
+                                let mut message =
+                                    format_summary(outcome, &format!("{src_label} → {dst_label}"));
+                                if is_cut && !dry_run {
+                                    if has_excludes {
+                                        message.push_str(
+                                            " (filtered cross-host copy, originals kept)",
+                                        );
+                                    } else if let Err(e) = src_sess.delete_entries(&sources).await {
+                                        let _ = tx.send(TaskResult::Err(format!(
+                                            "Copied, but source cleanup failed: {e}"
+                                        )));
+                                        return;
+                                    }
                                 }
                                 TaskResult::Ok {
-                                    message: format_summary(
-                                        outcome,
-                                        &format!("{src_label} → {dst_label}"),
-                                    ),
+                                    message,
                                     select_path: None,
-                                    clear_clipboard: is_cut && !dry_run,
+                                    clear_clipboard: is_cut && !dry_run && !has_excludes,
                                 }
                             }
                             Err(e) => {
@@ -3919,8 +3919,11 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                             {
                                 Ok(()) => {
                                     let uploaded = moved_sources.len();
-                                    if is_move {
-                                        let _ = ops::delete_entries(&moved_sources);
+                                    if is_move && let Err(e) = ops::delete_entries(&moved_sources) {
+                                        let _ = tx.send(TaskResult::Err(format!(
+                                            "Uploaded, but source cleanup failed: {e}"
+                                        )));
+                                        return;
                                     }
                                     TaskResult::Ok {
                                         message: if is_move {
@@ -4075,8 +4078,11 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         return;
                     }
                     let count = transferred_sources.len();
-                    if is_cut {
-                        let _ = src_sess.delete_entries(&transferred_sources).await;
+                    if is_cut && let Err(e) = src_sess.delete_entries(&transferred_sources).await {
+                        let _ = tx.send(TaskResult::Err(format!(
+                            "Copied, but source cleanup failed: {e}"
+                        )));
+                        return;
                     }
                     let verb = if is_cut { "Moved" } else { "Downloaded" };
                     let _ = tx.send(TaskResult::Ok {
@@ -4116,8 +4122,11 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         return;
                     }
                     let count = transferred_sources.len();
-                    if is_cut {
-                        let _ = ops::delete_entries(&transferred_sources);
+                    if is_cut && let Err(e) = ops::delete_entries(&transferred_sources) {
+                        let _ = tx.send(TaskResult::Err(format!(
+                            "Copied, but source cleanup failed: {e}"
+                        )));
+                        return;
                     }
                     let verb = if is_cut { "Moved" } else { "Uploaded" };
                     let _ = tx.send(TaskResult::Ok {
@@ -4134,8 +4143,9 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                 let src_label = src_sess.display_label();
                 let dst_label = dst_sess.display_label();
                 tokio::spawn(async move {
-                    let Ok(stage) = tempfile::TempDir::new() else {
-                        let _ = tx.send(TaskResult::Err("Failed to create temp staging dir".into()));
+                    let Ok(stage) = ops::private_tempdir_in(std::env::temp_dir()) else {
+                        let _ =
+                            tx.send(TaskResult::Err("Failed to create temp staging dir".into()));
                         return;
                     };
                     let mut dl_batch: Vec<(String, PathBuf)> = Vec::with_capacity(sources.len());
@@ -4178,8 +4188,11 @@ fn execute_pending_transfer(app: &mut App, pending: PendingTransfer, channels: &
                         return;
                     }
                     let count = transferred_sources.len();
-                    if is_cut {
-                        let _ = src_sess.delete_entries(&transferred_sources).await;
+                    if is_cut && let Err(e) = src_sess.delete_entries(&transferred_sources).await {
+                        let _ = tx.send(TaskResult::Err(format!(
+                            "Copied, but source cleanup failed: {e}"
+                        )));
+                        return;
                     }
                     let _ = tx.send(TaskResult::Ok {
                         message: format!(
