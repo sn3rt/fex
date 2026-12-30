@@ -174,6 +174,18 @@ pub fn map_mouse_event(
                 } else {
                     -PREVIEW_HSCROLL_STEP
                 })
+            } else if editor.width > 0 && editor.height > 0 {
+                Action::ScrollEditorHorizontal(if right {
+                    EDITOR_HSCROLL_STEP
+                } else {
+                    -EDITOR_HSCROLL_STEP
+                })
+            } else if preview.width > 0 && preview.height > 0 {
+                Action::ScrollPreviewHorizontal(if right {
+                    PREVIEW_HSCROLL_STEP
+                } else {
+                    -PREVIEW_HSCROLL_STEP
+                })
             } else {
                 Action::None
             }
@@ -181,13 +193,13 @@ pub fn map_mouse_event(
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
             let down = matches!(ev.kind, MouseEventKind::ScrollDown);
             if ev.modifiers.contains(KeyModifiers::SHIFT) {
-                if editor.contains(at) {
+                if editor.contains(at) || (editor.width > 0 && editor.height > 0 && !preview.contains(at)) {
                     Action::ScrollEditorHorizontal(if down {
                         EDITOR_HSCROLL_STEP
                     } else {
                         -EDITOR_HSCROLL_STEP
                     })
-                } else if preview.contains(at) {
+                } else if preview.contains(at) || (preview.width > 0 && preview.height > 0) {
                     Action::ScrollPreviewHorizontal(if down {
                         PREVIEW_HSCROLL_STEP
                     } else {
@@ -564,7 +576,23 @@ mod tests {
             at(MouseEventKind::ScrollLeft, 50, 5),
             Action::ScrollPreviewHorizontal(-PREVIEW_HSCROLL_STEP)
         );
-        assert_eq!(at(MouseEventKind::ScrollRight, 10, 5), Action::None);
+        // Horizontal swipe over the file list falls back to the visible preview/editor pane.
+        assert_eq!(
+            at(MouseEventKind::ScrollRight, 10, 5),
+            Action::ScrollPreviewHorizontal(PREVIEW_HSCROLL_STEP)
+        );
+        // With neither preview nor editor visible, horizontal scroll does nothing.
+        assert_eq!(
+            map_mouse_event(
+                wheel(MouseEventKind::ScrollRight, 10, 5),
+                &InputMode::Normal,
+                list,
+                empty,
+                empty,
+                empty
+            ),
+            Action::None
+        );
         assert_eq!(
             map_mouse_event(
                 wheel(MouseEventKind::ScrollRight, 40, 5),
