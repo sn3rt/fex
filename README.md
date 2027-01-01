@@ -10,8 +10,8 @@ A fast, async 2-pane terminal file manager written in Rust (`ratatui` + `tokio`)
   - **Text & code**: syntax-highlighted (`syntect`) with binary detection and scrolling (`J`/`K`, or the mouse wheel over the preview).
   - **Images**: Kitty Graphics, Sixel, iTerm2, and automatic Unicode half-block fallback (`ratatui-image`).
   - **Videos**: inline animated playback right inside the preview pane (`ffmpeg` PPM frame stream, `P` to play/pause, muted by default) + `ffprobe` resolution/duration/codec/fps metadata.
-  - **Audio**: `ffprobe` tags (title, artist, album, bitrate, sample rate) + cached embedded cover art.
-  - **PDFs**: cached page-1 image preview via `pdftoppm` (or `pdftotext` fallback).
+  - **Audio**: built-in tags (title, artist, album, bitrate, sample rate) + embedded cover art (`lofty`, with `ffprobe` as fallback for formats such as WMA).
+  - **PDFs**: built-in cached page-1 image preview (`hayro`, with `pdftoppm` / `pdftotext` as fallback).
   - **Archives**: pure-Rust listing for `.zip`, `.tar`, and `.tar.gz`/`.tgz` (plus `tar -tf` fallback for `.xz`/`.zst`/`.bz2`).
 - **Async recursive directory sizes**: capped background calculation (same-filesystem, hardlink-deduplicated, cached per `(path, mtime)`), plus `D` for a full uncapped scan.
 - **Safe file operations & drag-and-drop**: FreeDesktop Trash by default (with permanent delete option), recursive copy/move with non-clobbering conflict names, single-item & `$EDITOR` bulk rename, copy path (`Y`), copy file/image to clipboard (`Ctrl-y`), built-in pure-Rust Wayland drag-out popup (`Ctrl-g` / `fex --drag`, styled directly from `fex.theme` / `lua/palette.lua` with image thumbnails), drop-into-terminal Copy/Move/Jump modal, subshell (`$`), and `--cwd-file` shell `cd`-on-exit support.
@@ -32,10 +32,10 @@ cargo build --release
 
 ### Optional Runtime Tools
 
-Everything works out of the box with zero external tools (TUI, text highlighting, images, ZIP/TAR archives, dir sizes, fuzzy search, Trash, Lua config). Installing these optional packages enables extra media previews:
+Everything works out of the box with zero external tools (TUI, text highlighting, images, PDFs, audio tags & cover art, ZIP/TAR archives, dir sizes, fuzzy search, Trash, Lua config). Installing these optional packages enables extra media previews:
 
-- **`ffmpeg`** (`ffmpeg` + `ffprobe`): video keyframe thumbnails, video metadata, audio tags & cover art.
-- **`poppler-utils`** (`pdftoppm` + `pdfinfo` + `pdftotext`): inline PDF page-1 previews.
+- **`ffmpeg`** (`ffmpeg` + `ffprobe`): video playback, thumbnails and metadata, plus audio formats the built-in reader does not support (WMA).
+- **`poppler-utils`** (`pdftoppm` + `pdfinfo` + `pdftotext`): fallback for PDFs the built-in renderer cannot handle.
 - **`wl-clipboard` / `xclip`**: copy images (`image/png`) or files (`text/uri-list`) to the OS clipboard (`Ctrl-y`).
 - **`dragon-drop` / `ripdrag` / `blobdrop`** *(X11 fallback only)*: on Wayland, `fex` uses its built-in pure-Rust `fex --drag` window (`app_id = "fex-drag"`) with zero external dependencies.
 

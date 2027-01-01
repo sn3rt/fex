@@ -5,14 +5,29 @@ use std::hash::{Hash, Hasher};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::Pdf;
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::{DynamicImage, ImageReader};
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
+use lofty::mp4::{Mp4Codec, Mp4File};
+use lofty::picture::PictureType;
+use lofty::probe::Probe;
+use lofty::tag::ItemKey;
 use serde::Deserialize;
 use tokio::process::Command;
 
 const MAX_DECODED_DIM: u32 = 1920;
+/// Longest side, in pixels, of a rendered PDF page.
+const PDF_RENDER_DIM: f32 = 960.0;
+/// The built-in renderer reads the whole document into memory.
+const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct ImageMeta {
@@ -225,6 +240,88 @@ pub async fn probe_video_metadata(path: &Path) -> Result<VideoMeta> {
     })
 }
 
+/// Read audio tags, stream properties and cover art without external tools.
+pub fn load_audio(path: &Path) -> Result<(AudioMeta, Option<DynamicImage>)> {
+    let probe = Probe::open(path)
+        .with_context(|| format!("failed to open audio {}", path.display()))?
+        .guess_file_type()?;
+    let file_type = probe.file_type();
+
+    let (file, codec): (TaggedFile, Option<&str>) = if file_type == Some(FileType::Mp4) {
+        // `TaggedFile` drops the codec, which is what tells AAC from ALAC.
+        let mp4 = Mp4File::read_from(&mut fs::File::open(path)?, ParseOptions::new())?;
+        let codec = match mp4.properties().codec() {
+            Some(Mp4Codec::AAC) => Some("aac"),
+            Some(Mp4Codec::ALAC) => Some("alac"),
+            Some(Mp4Codec::MP3) => Some("mp3"),
+            Some(Mp4Codec::FLAC) => Some("flac"),
+            _ => None,
+        };
+        (mp4.into(), codec)
+    } else {
+        let codec = match file_type {
+            Some(FileType::Aac) => Some("aac"),
+            Some(FileType::Flac) => Some("flac"),
+            Some(FileType::Mpeg) => Some("mp3"),
+            Some(FileType::Opus) => Some("opus"),
+            Some(FileType::Vorbis) => Some("vorbis"),
+            Some(FileType::Speex) => Some("speex"),
+            Some(FileType::Wav) => Some("wav"),
+            _ => None,
+        };
+        (probe.read()?, codec)
+    };
+
+    // The format's main tag wins, then any others (such as ID3v1).
+    let primary = file.primary_tag_type();
+    let mut tags: Vec<_> = file.tags().iter().collect();
+    tags.sort_by_key(|tag| tag.tag_type() != primary);
+
+    let lookup = |keys: &[ItemKey]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            tags.iter()
+                .filter_map(|tag| tag.get_string(*key))
+                .map(str::trim)
+                .find(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+    };
+
+    let pictures = || tags.iter().flat_map(|tag| tag.pictures());
+    let picture = pictures()
+        .find(|pic| pic.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures().next());
+    let cover = picture
+        .and_then(|pic| image::load_from_memory(pic.data()).ok())
+        .map(|img| {
+            if img.width() > MAX_DECODED_DIM || img.height() > MAX_DECODED_DIM {
+                img.thumbnail(MAX_DECODED_DIM, MAX_DECODED_DIM)
+            } else {
+                img
+            }
+        });
+
+    let props = file.properties();
+    let meta = AudioMeta {
+        title: lookup(&[ItemKey::TrackTitle]),
+        artist: lookup(&[ItemKey::TrackArtist, ItemKey::AlbumArtist]),
+        album: lookup(&[ItemKey::AlbumTitle]),
+        date: lookup(&[ItemKey::RecordingDate, ItemKey::Year, ItemKey::ReleaseDate]),
+        duration_secs: Some(props.duration().as_secs_f64()).filter(|d| *d > 0.0),
+        codec: codec.map(str::to_string),
+        bitrate_kbps: props
+            .audio_bitrate()
+            .or(props.overall_bitrate())
+            .filter(|kbps| *kbps > 0)
+            .map(u64::from),
+        sample_rate_hz: props.sample_rate().filter(|hz| *hz > 0),
+        channels: props.channels().filter(|ch| *ch > 0).map(u32::from),
+        has_cover_art: picture.is_some(),
+    };
+    Ok((meta, cover))
+}
+
+/// `ffprobe` fallback for formats [`load_audio`] cannot read, such as WMA.
 pub async fn probe_audio_metadata(path: &Path) -> Result<AudioMeta> {
     let parsed = run_ffprobe(path).await?;
 
@@ -524,22 +621,123 @@ pub async fn probe_pdf_pages(path: &Path) -> Option<u32> {
     None
 }
 
-pub async fn render_pdf_page_image(path: &Path) -> Result<PathBuf> {
-    render_pdf_page_image_in(path, &ensure_thumbnail_cache_dir()?).await
+pub struct PdfPreview {
+    pub image_path: PathBuf,
+    pub page_count: Option<u32>,
 }
 
-async fn render_pdf_page_image_in(path: &Path, cache_dir: &Path) -> Result<PathBuf> {
-    let cache_path = thumbnail_cache_path(cache_dir, path, "pdf-p1", "png")?;
+/// Render page 1 to `out_path` as PNG and return the document's page count.
+///
+/// Runs inside the hidden `fex --render-pdf` child process, see
+/// [`render_pdf_page_image`].
+pub fn render_pdf_to_png(path: &Path, out_path: &Path) -> Result<usize> {
+    let size = fs::metadata(path)?.len();
+    if size > MAX_PDF_BYTES {
+        bail!("file is too large to render");
+    }
+    let pdf = Pdf::new(fs::read(path)?).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let pages = pdf.pages();
+    let page = pages.first().context("PDF has no pages")?;
+
+    let (width, height) = page.render_dimensions();
+    let scale = PDF_RENDER_DIM / width.max(height);
+    if !scale.is_finite() || width * scale < 1.0 || height * scale < 1.0 {
+        bail!("unsupported page size {width}x{height}");
+    }
+
+    let pixmap = hayro::render(
+        page,
+        &RenderCache::new(),
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+    let png = pixmap.into_png().context("failed to encode PDF page")?;
+    fs::write(out_path, png)?;
+    Ok(pages.len())
+}
+
+/// Render page 1 with the built-in renderer, or `pdftoppm` when that fails.
+///
+/// The built-in renderer runs in a child `fex`. A malformed PDF that panics,
+/// overflows the stack or hangs then cannot take the UI down, and dropping this
+/// future on cursor movement kills the render.
+pub async fn render_pdf_page_image(path: &Path) -> Result<PdfPreview> {
+    let cache_dir = ensure_thumbnail_cache_dir()?;
+    let cache_path = thumbnail_cache_path(&cache_dir, path, "pdf-p1-v2", "png")?;
+    let count_path = cache_path.with_extension("pages");
     if let Ok(meta) = fs::metadata(&cache_path)
         && meta.len() > 0
     {
-        return Ok(cache_path);
+        return Ok(PdfPreview {
+            image_path: cache_path,
+            page_count: fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|n| n.trim().parse().ok()),
+        });
     }
 
-    let stage = crate::ops::private_tempdir_in(cache_dir)?;
-    let tmp_prefix = stage.path().join("page");
-    let expected_png = tmp_prefix.with_extension("png");
+    let stage = crate::ops::private_tempdir_in(&cache_dir)?;
+    let tmp_png = stage.path().join("page.png");
+    let page_count = match run_builtin_pdf_render(path, &tmp_png).await {
+        Ok(count) => Some(count),
+        Err(err) => {
+            if !crate::config::executable_on_path("pdftoppm") {
+                return Err(err);
+            }
+            run_pdftoppm(path, &tmp_png).await?;
+            probe_pdf_pages(path).await
+        }
+    };
 
+    if let Some(count) = page_count {
+        let tmp_count = stage.path().join("page.pages");
+        fs::write(&tmp_count, count.to_string())?;
+        fs::set_permissions(&tmp_count, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp_count, &count_path)?;
+    }
+    fs::set_permissions(&tmp_png, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp_png, &cache_path)?;
+    Ok(PdfPreview {
+        image_path: cache_path,
+        page_count,
+    })
+}
+
+async fn run_builtin_pdf_render(path: &Path, out_path: &Path) -> Result<u32> {
+    // Still works after the running binary was replaced by an upgrade.
+    let exe = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
+    let child = Command::new(exe)
+        .arg("--render-pdf")
+        .arg(path)
+        .arg(out_path)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(PDF_RENDER_TIMEOUT, child)
+        .await
+        .context("PDF took too long to render")?
+        .context("failed to start the PDF renderer")?;
+
+    match output.status.code() {
+        Some(0) => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .context("PDF renderer returned no page count"),
+        Some(1) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+        _ => bail!("PDF renderer crashed"),
+    }
+}
+
+async fn run_pdftoppm(path: &Path, out_png: &Path) -> Result<()> {
     let status = Command::new("pdftoppm")
         .args([
             "-png",
@@ -552,7 +750,7 @@ async fn render_pdf_page_image_in(path: &Path, cache_dir: &Path) -> Result<PathB
             "-singlefile",
         ])
         .arg(path)
-        .arg(&tmp_prefix)
+        .arg(out_png.with_extension(""))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -562,18 +760,12 @@ async fn render_pdf_page_image_in(path: &Path, cache_dir: &Path) -> Result<PathB
         .context("failed to execute pdftoppm")?;
 
     if !status.success() {
-        let _ = fs::remove_file(&expected_png);
         bail!("pdftoppm exited with status {status}");
     }
-    let meta = fs::metadata(&expected_png)?;
-    if meta.len() == 0 {
-        let _ = fs::remove_file(&expected_png);
+    if fs::metadata(out_png)?.len() == 0 {
         bail!("pdftoppm produced empty PNG");
     }
-
-    fs::set_permissions(&expected_png, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&expected_png, &cache_path)?;
-    Ok(cache_path)
+    Ok(())
 }
 
 pub async fn extract_pdf_text(path: &Path) -> Result<String> {
@@ -701,11 +893,73 @@ mod tests {
         assert!(meta.duration_secs.unwrap_or(0.0) >= 0.8);
     }
 
-    #[tokio::test]
-    async fn renders_minimal_pdf_first_page() {
-        if !crate::config::executable_on_path("pdftoppm") {
-            return;
-        }
+    #[test]
+    fn loads_audio_tags_and_cover_without_external_tools() {
+        use lofty::config::WriteOptions;
+        use lofty::picture::{MimeType, Picture};
+        use lofty::tag::{Tag, TagExt, TagType};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tone.wav");
+        // One second of 8 kHz mono 16-bit silence.
+        let data_len = 16_000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8_000u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(wav.len() + data_len as usize, 0);
+        fs::write(&path, wav).unwrap();
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbImage::from_pixel(8, 6, Rgb([1, 2, 3]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.insert_text(ItemKey::TrackTitle, "Test Tone".to_string());
+        tag.insert_text(ItemKey::TrackArtist, "fex".to_string());
+        tag.push_picture(
+            Picture::unchecked(png.into_inner())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Png)
+                .build(),
+        );
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+
+        let (meta, cover) = load_audio(&path).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Test Tone"));
+        assert_eq!(meta.artist.as_deref(), Some("fex"));
+        assert_eq!(meta.duration_secs, Some(1.0));
+        assert_eq!(meta.sample_rate_hz, Some(8_000));
+        assert_eq!(meta.channels, Some(1));
+        assert!(meta.has_cover_art);
+        assert_eq!(cover.unwrap().width(), 8);
+    }
+
+    #[test]
+    fn rejects_invalid_pdf_and_audio() {
+        let dir = TempDir::new().unwrap();
+        let pdf = dir.path().join("bad.pdf");
+        let out = dir.path().join("page.png");
+        fs::write(&pdf, b"not a pdf").unwrap();
+        assert!(render_pdf_to_png(&pdf, &out).is_err());
+        assert!(!out.exists());
+
+        let audio = dir.path().join("bad.wma");
+        fs::write(&audio, b"not audio").unwrap();
+        assert!(load_audio(&audio).is_err());
+    }
+
+    #[test]
+    fn renders_minimal_pdf_first_page() {
         let dir = TempDir::new().unwrap();
         let pdf_path = dir.path().join("hello.pdf");
         // Valid minimal single-page PDF document.
@@ -719,15 +973,13 @@ xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n000000
 trailer<</Size 6/Root 1 0 R>>\nstartxref\n379\n%%EOF\n";
         fs::write(&pdf_path, minimal_pdf).unwrap();
 
-        let cache = crate::ops::private_tempdir_in(dir.path()).unwrap();
-        let png = render_pdf_page_image_in(&pdf_path, cache.path())
-            .await
-            .unwrap();
-        assert_eq!(png.parent(), Some(cache.path()));
-        assert!(png.exists());
+        let png = dir.path().join("page.png");
+        assert_eq!(render_pdf_to_png(&pdf_path, &png).unwrap(), 1);
         let (decoded, meta) = load_image(&png).unwrap();
         assert_eq!(meta.format, "PNG");
-        assert!(decoded.width() > 0 && decoded.height() > 0);
+        assert_eq!((decoded.width(), decoded.height()), (960, 480));
+        // The text uses a standard font that is not embedded in the PDF.
+        assert!(decoded.to_luma8().pixels().any(|px| px.0[0] < 64));
     }
 
     #[test]

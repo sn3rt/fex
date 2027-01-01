@@ -14,6 +14,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 flate2 = "1"
+hayro = "0.10.0"
 ignore = "0.4"
 # Keep image decoding and PNG output, omit the unused AVIF encoder.
 image = { version = "0.25", default-features = false, features = [
@@ -21,6 +22,7 @@ image = { version = "0.25", default-features = false, features = [
     "png", "pnm", "qoi", "tga", "tiff", "webp",
 ] }
 jiff = { version = "1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
+lofty = "0.26.0"
 lsp-types = "0.97"
 mlua = { version = "0.12", features = ["lua54", "vendored", "anyhow"] }
 notify = "8"

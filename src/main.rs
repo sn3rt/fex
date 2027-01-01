@@ -99,6 +99,10 @@ struct Cli {
     #[arg(long)]
     check_graphics: bool,
 
+    /// Internal: render page 1 of a PDF to a PNG and print the page count
+    #[arg(long, hide = true, num_args = 2, allow_hyphen_values = true, value_names = ["PDF", "PNG"])]
+    render_pdf: Option<Vec<PathBuf>>,
+
     /// With --drag, keep the popup open after dropping instead of auto-closing
     #[arg(long)]
     keep: bool,
@@ -311,6 +315,17 @@ async fn main() -> Result<()> {
 
     if cli.check_graphics {
         return run_check_graphics();
+    }
+
+    if let Some([pdf, png]) = cli.render_pdf.as_deref() {
+        match preview::media::render_pdf_to_png(pdf, png) {
+            Ok(pages) => println!("{pages}"),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
     }
 
     let sort_override = match cli.sort {

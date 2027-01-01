@@ -19,7 +19,7 @@ use crate::fs_entry::{
 use crate::preview::archive::{ArchivePreview, load_archive_preview};
 use crate::preview::media::{
     AudioMeta, ImageMeta, VideoMeta, extract_audio_cover, extract_pdf_text,
-    extract_video_thumbnail, load_image, probe_audio_metadata, probe_pdf_pages,
+    extract_video_thumbnail, load_audio, load_image, probe_audio_metadata, probe_pdf_pages,
     probe_video_metadata, render_pdf_page_image,
 };
 use crate::preview::text::{
@@ -259,6 +259,23 @@ async fn generate_preview(
             }
         }
         FileKind::Audio => {
+            let audio_path = path.clone();
+            let picker_builtin = picker.clone();
+            let builtin = tokio::task::spawn_blocking(move || {
+                let (meta, cover) = load_audio(&audio_path)?;
+                let protocol = cover.map(|img| picker_builtin.new_resize_protocol(img));
+                Ok::<_, anyhow::Error>((meta, protocol))
+            })
+            .await;
+            if let Ok(Ok((meta, protocol))) = builtin {
+                return PreviewContent::Audio {
+                    protocol,
+                    meta,
+                    hint: None,
+                };
+            }
+
+            // Formats the built-in reader does not know, such as WMA.
             let has_ffprobe = executable_on_path("ffprobe");
             let has_ffmpeg = executable_on_path("ffmpeg");
             let meta = if has_ffprobe {
@@ -281,7 +298,7 @@ async fn generate_preview(
                 None
             };
             let hint = if !has_ffprobe {
-                Some("Install ffmpeg for audio tags and cover-art previews".to_string())
+                Some("Install ffmpeg to preview this audio file".to_string())
             } else {
                 None
             };
@@ -292,25 +309,22 @@ async fn generate_preview(
             }
         }
         FileKind::Pdf => {
-            let page_count = if executable_on_path("pdfinfo") {
-                probe_pdf_pages(&path).await
-            } else {
-                None
-            };
-
-            let protocol = if executable_on_path("pdftoppm") {
-                match render_pdf_page_image(&path).await {
-                    Ok(png_path) => tokio::task::spawn_blocking(move || {
-                        let (img, _) = load_image(&png_path)?;
+            let mut render_error = None;
+            let (protocol, page_count) = match render_pdf_page_image(&path).await {
+                Ok(pdf) => {
+                    let protocol = tokio::task::spawn_blocking(move || {
+                        let (img, _) = load_image(&pdf.image_path)?;
                         Ok::<_, anyhow::Error>(picker.new_resize_protocol(img))
                     })
                     .await
                     .ok()
-                    .and_then(|r| r.ok()),
-                    Err(_) => None,
+                    .and_then(|r| r.ok());
+                    (protocol, pdf.page_count)
                 }
-            } else {
-                None
+                Err(err) => {
+                    render_error = Some(err);
+                    (None, probe_pdf_pages(&path).await)
+                }
             };
 
             let text_fallback = if protocol.is_none() && executable_on_path("pdftotext") {
@@ -323,7 +337,10 @@ async fn generate_preview(
             };
 
             let hint = if protocol.is_none() && text_fallback.is_none() {
-                Some("Install poppler-utils (pdftoppm) for inline PDF previews".to_string())
+                Some(match render_error {
+                    Some(err) => format!("PDF preview failed: {err}"),
+                    None => "PDF preview failed".to_string(),
+                })
             } else {
                 None
             };
