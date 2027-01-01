@@ -56,6 +56,10 @@
               lockFile = ./Cargo.lock;
             };
 
+            nativeBuildInputs = [
+              pkgs.removeReferencesTo
+            ];
+
             buildPhase = ''
               runHook preBuild
               cargo build --release --offline --target ${muslTarget}
@@ -67,6 +71,12 @@
               install -Dm755 target/${muslTarget}/release/fex $out/bin/fex
               runHook postInstall
             '';
+
+            postFixup = ''
+              remove-references-to -t ${rustToolchainStatic} $out/bin/*
+            '';
+
+            allowedReferences = [ ];
 
             # Unit tests run in packages.default; skip here for static musl target.
             doCheck = false;
